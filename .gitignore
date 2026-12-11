@@ -1,0 +1,13 @@
+target/
+dist/
+*.egg-info/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.venv/
+*.so
+*.pyd
+python/oceanliner/oceanliner*.so
+python/oceanliner/oceanliner*.pyd
+Cargo.lock
+uv.lock

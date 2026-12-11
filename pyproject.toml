@@ -1,0 +1,26 @@
+[build-system]
+requires      = ["maturin>=1.4"]
+build-backend = "maturin"
+
+[project]
+name            = "oceanliner"
+version         = "0.1.0"
+description     = "Named in-process pub/sub for Python, powered by Rust"
+requires-python = ">=3.10,<3.13"
+license         = { text = "MIT" }
+
+[project.optional-dependencies]
+dev = ["pytest>=7", "pytest-asyncio>=0.23", "mypy>=1.0", "maturin>=1.4"]
+
+[tool.maturin]
+features      = ["pyo3/extension-module"]
+python-source = "python"
+module-name   = "oceanliner.oceanliner"
+
+[tool.mypy]
+strict = true
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths    = ["tests"]
