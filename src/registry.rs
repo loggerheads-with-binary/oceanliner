@@ -3,8 +3,21 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::time::{Duration, Instant};
 use tracing::info;
+
+/// Simulated time for deterministic tests: `now()` is real time plus an offset
+/// that tests move forward with `advance_clock` (never backwards).
+static CLOCK_OFFSET_NS: AtomicU64 = AtomicU64::new(0);
+
+pub fn now() -> Instant {
+    Instant::now() + Duration::from_nanos(CLOCK_OFFSET_NS.load(Relaxed))
+}
+
+pub fn advance_clock(d: Duration) {
+    CLOCK_OFFSET_NS.fetch_add(d.as_nanos() as u64, Relaxed);
+}
 
 pub trait SlotOps: Send + Sync + 'static {
     fn create(name: &str) -> Self;
@@ -83,6 +96,8 @@ impl<S: SlotOps> Registry<S> {
 
     pub fn list(&self, closed: bool) -> Vec<String> {
         let map = self.map.read().unwrap();
-        map.iter().filter(|(_, s)| s.is_closed() == closed).map(|(k, _)| k.clone()).collect()
+        let mut v: Vec<String> = map.iter().filter(|(_, s)| s.is_closed() == closed).map(|(k, _)| k.clone()).collect();
+        v.sort(); // deterministic output (HashMap order is random)
+        v
     }
 }

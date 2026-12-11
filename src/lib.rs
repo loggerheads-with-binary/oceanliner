@@ -9,6 +9,15 @@ mod registry;
 mod sync_pubsub;
 mod sync_registry;
 
+/// Test seam: move the registry's clock forward (used for closed-name ages).
+#[pyfunction]
+fn _advance_clock(seconds: f64) -> PyResult<()> {
+    let d = std::time::Duration::try_from_secs_f64(seconds)
+        .map_err(|_| pyo3::exceptions::PyValueError::new_err("seconds must be a finite, non-negative number"))?;
+    registry::advance_clock(d);
+    Ok(())
+}
+
 #[pymodule]
 fn oceanliner(m: &Bound<'_, PyModule>) -> PyResult<()> {
     logging::init_from_env();
@@ -38,5 +47,6 @@ fn oceanliner(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(async_pubsub::async_list_channels, m)?)?;
     m.add_function(wrap_pyfunction!(async_pubsub::async_list_closed, m)?)?;
     m.add_function(wrap_pyfunction!(logging::init_logging, m)?)?;
+    m.add_function(wrap_pyfunction!(_advance_clock, m)?)?;
     Ok(())
 }

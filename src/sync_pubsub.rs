@@ -4,8 +4,8 @@
 //! `Receiver` is `Sync`, so no mutex is needed and `queue_depth` never waits
 //! behind a blocked `recv`.
 
-use crate::sync_registry::{Closed, Item, REGISTRY, Slot};
-use crossbeam_channel::{Receiver, RecvTimeoutError, SendTimeoutError, TryRecvError};
+use crate::sync_registry::{Closed, Gone, Item, REGISTRY, Slot};
+use crossbeam_channel::{never, select, Receiver, SendTimeoutError, TryRecvError, TrySendError};
 use pyo3::create_exception;
 use pyo3::exceptions::{PyException, PyTimeoutError, PyValueError};
 use pyo3::prelude::*;
@@ -29,6 +29,9 @@ pub(crate) fn check_name(name: &str) -> PyResult<()> {
     }
     Ok(())
 }
+
+/// How often a blocked `publish_wait` re-checks that its subscriber is still attached.
+const WAIT_SLICE: Duration = Duration::from_millis(20);
 
 // ── Publisher ────────────────────────────────────────────────────────────────
 
@@ -89,26 +92,59 @@ impl SyncPublisher {
         }
         let msg: Arc<[u8]> = Arc::from(data);
         let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
-        let (sent, timed_out) = py.allow_threads(|| {
-            let mut sent = 0;
-            for tx in &senders {
-                let item = Item::Data(msg.clone());
-                let r = match deadline {
-                    None => tx.send(item).map_err(|_| false),
-                    Some(d) => tx.send_deadline(item, d).map_err(|e| matches!(e, SendTimeoutError::Timeout(_))),
-                };
-                match r {
-                    Ok(()) => sent += 1,
-                    Err(true) => return (sent, true),
-                    Err(false) => {} // subscriber detached meanwhile
+        // Fast path with the GIL held: deliver in attach order until a subscriber is full.
+        let mut sent = 0;
+        let mut first_full = senders.len();
+        for (i, (tx, attached)) in senders.iter().enumerate() {
+            if !attached.load(Acquire) {
+                continue;
+            }
+            match tx.try_send(msg.clone()) {
+                Ok(()) => sent += 1,
+                Err(TrySendError::Disconnected(_)) => {}
+                Err(TrySendError::Full(_)) => {
+                    first_full = i;
+                    break;
                 }
             }
-            (sent, false)
-        });
+        }
+        let mut timed_out = false;
+        if first_full < senders.len() {
+            let rest = &senders[first_full..];
+            let (more, t) = py.allow_threads(|| {
+                let mut sent = 0;
+                for (tx, attached) in rest {
+                    let mut item = msg.clone();
+                    // Wait in short slices so a detach/close of this subscriber releases us.
+                    while attached.load(Acquire) {
+                        let slice = deadline.map_or(WAIT_SLICE, |d| d.saturating_duration_since(Instant::now()).min(WAIT_SLICE));
+                        match tx.send_timeout(item, slice) {
+                            Ok(()) => {
+                                sent += 1;
+                                break;
+                            }
+                            Err(SendTimeoutError::Timeout(it)) => {
+                                if deadline.is_some_and(|d| Instant::now() >= d) {
+                                    return (sent, true);
+                                }
+                                item = it;
+                            }
+                            Err(SendTimeoutError::Disconnected(_)) => break,
+                        }
+                    }
+                }
+                (sent, false)
+            });
+            sent += more;
+            timed_out = t;
+        }
         if timed_out {
             return Err(PyTimeoutError::new_err(format!(
                 "publish_wait timed out after delivering to {sent} subscriber(s)"
             )));
+        }
+        if self.slot.is_closed() {
+            return Err(closed_err("channel", &self.slot.name)); // closed while we waited
         }
         Ok(sent)
     }
@@ -153,7 +189,15 @@ pub struct SyncSubscriber {
     id: u64,
     rx: Receiver<Item>,
     dropped: Arc<AtomicU64>,
-    gone: Option<Arc<AtomicBool>>,
+    gone: Option<Gone>,
+    wake_rx: Option<Receiver<()>>,
+}
+
+enum Waited {
+    Data(Item),
+    Wake,
+    Timeout,
+    Closed,
 }
 
 enum Mode {
@@ -163,16 +207,15 @@ enum Mode {
 }
 
 impl SyncSubscriber {
-    /// Raise-once check for raise_on_publishers_gone. The flag is set before
-    /// the wake-up sentinel is sent, and a failed sentinel send means the queue
-    /// was full, so a later pop is guaranteed to reach this check with an empty
-    /// queue — the notification cannot be lost.
+    /// Raise-once check for raise_on_publishers_gone. Data always drains first
+    /// (the check needs an empty queue); a blocked receiver is woken through
+    /// `wake_rx`, a busy one reaches this check on its next pull.
     fn check_gone(&self) -> Result<(), PullErr> {
         if let Some(g) = &self.gone {
-            if g.load(Acquire)
+            if g.flag.load(Acquire)
                 && self.rx.is_empty()
                 && self.slot.publisher_count() == 0
-                && g.swap(false, AcqRel)
+                && g.flag.swap(false, AcqRel)
             {
                 return Err(PullErr::Gone);
             }
@@ -180,25 +223,44 @@ impl SyncSubscriber {
         Ok(())
     }
 
-    fn pull(&self, py: Python<'_>, mode: Mode) -> Result<Option<Arc<[u8]>>, PullErr> {
+    /// Block (GIL released) until data, a gone wake-up, close, or the deadline.
+    fn wait(&self, py: Python<'_>, deadline: Option<Instant>) -> Waited {
+        let none = never::<()>();
+        let wake = self.wake_rx.as_ref().unwrap_or(&none);
+        py.allow_threads(|| match deadline {
+            None => select! {
+                recv(self.rx) -> m => m.map_or(Waited::Closed, Waited::Data),
+                recv(wake) -> _ => Waited::Wake,
+            },
+            Some(d) => select! {
+                recv(self.rx) -> m => m.map_or(Waited::Closed, Waited::Data),
+                recv(wake) -> _ => Waited::Wake,
+                default(d.saturating_duration_since(Instant::now())) => Waited::Timeout,
+            },
+        })
+    }
+
+    fn pull(&self, py: Python<'_>, mode: Mode) -> Result<Option<Item>, PullErr> {
         loop {
             self.check_gone()?;
-            let item = match mode {
+            let waited = match mode {
                 Mode::Try => match self.rx.try_recv() {
-                    Ok(i) => i,
+                    Ok(i) => Waited::Data(i),
                     Err(TryRecvError::Empty) => return Ok(None),
                     Err(TryRecvError::Disconnected) => return Err(PullErr::Closed),
                 },
-                Mode::Block => py.allow_threads(|| self.rx.recv()).map_err(|_| PullErr::Closed)?,
-                Mode::Until(d) => match py.allow_threads(|| self.rx.recv_deadline(d)) {
-                    Ok(i) => i,
-                    Err(RecvTimeoutError::Timeout) => return Ok(None),
-                    Err(RecvTimeoutError::Disconnected) => return Err(PullErr::Closed),
+                // Data already queued: take it with the GIL held (releasing and re-taking it
+                // is expensive under contention); only block when there is nothing.
+                Mode::Block | Mode::Until(_) => match self.rx.try_recv() {
+                    Ok(i) => Waited::Data(i),
+                    Err(_) => self.wait(py, if let Mode::Until(d) = mode { Some(d) } else { None }),
                 },
             };
-            match item {
-                Item::Data(b) => return Ok(Some(b)),
-                Item::Gone => self.check_gone()?, // stale if a publisher re-attached: keep waiting
+            match waited {
+                Waited::Data(b) => return Ok(Some(b)),
+                Waited::Wake => {} // loop: re-check; stale if a publisher re-attached
+                Waited::Timeout => return Ok(None),
+                Waited::Closed => return Err(PullErr::Closed),
             }
         }
     }
@@ -252,10 +314,8 @@ impl SyncSubscriber {
     /// Everything currently queued, without blocking.
     fn drain<'py>(&self, py: Python<'py>) -> Vec<Bound<'py, PyBytes>> {
         let mut out = Vec::new();
-        while let Ok(item) = self.rx.try_recv() {
-            if let Item::Data(b) = item {
-                out.push(PyBytes::new_bound(py, &b));
-            }
+        while let Ok(b) = self.rx.try_recv() {
+            out.push(PyBytes::new_bound(py, &b));
         }
         out
     }
@@ -328,7 +388,7 @@ pub fn subscriber(name: &str, capacity: usize, raise_on_publishers_gone: bool) -
         s.add_subscriber(capacity, raise_on_publishers_gone).map(|p| (s.clone(), p))
     });
     let (slot, p) = r.map_err(|Closed| closed_err("channel", name))?;
-    Ok(SyncSubscriber { slot, id: p.id, rx: p.rx, dropped: p.dropped, gone: p.gone })
+    Ok(SyncSubscriber { slot, id: p.id, rx: p.rx, dropped: p.dropped, gone: p.gone, wake_rx: p.wake_rx })
 }
 
 /// Close `name` for good: existing subscribers drain then see the close, new

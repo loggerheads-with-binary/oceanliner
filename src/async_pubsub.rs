@@ -32,7 +32,8 @@ fn bytes_obj(b: &[u8]) -> PyObject {
 
 // ── Publisher ────────────────────────────────────────────────────────────────
 
-#[pyclass(name = "AsyncPublisher", module = "oceanliner.oceanliner")]
+// Wrapped by oceanliner._async.AsyncPublisher (awaitable `publish`, async context manager).
+#[pyclass(name = "_AsyncPublisher", module = "oceanliner.oceanliner")]
 pub struct AsyncPublisher {
     slot: Arc<ASlot>,
     detached: AtomicBool,
@@ -62,17 +63,8 @@ impl Drop for AsyncPublisher {
 
 #[pymethods]
 impl AsyncPublisher {
-    /// Awaitable broadcast; resolves to the number of subscribers it reached.
-    /// Never waits for slow subscribers: they get SubscriberLagError instead.
-    /// The send happens when awaited. For tight loops use `publish_sync`.
-    fn publish<'py>(&self, py: Python<'py>, data: &[u8]) -> PyResult<Bound<'py, PyAny>> {
-        let msg: Msg = Arc::from(data);
-        let slot = self.slot.clone();
-        let detached = self.detached.load(Acquire);
-        future_into_py(py, async move { Self::send(&slot, detached, msg) })
-    }
-
-    /// Same as `publish` but immediate and not awaitable; fine from sync code.
+    /// Broadcast now. Returns the number of subscribers it reached; never waits for slow
+    /// ones (they get SubscriberLagError). Fine from sync code and tight loops.
     fn publish_sync(&self, data: &[u8]) -> PyResult<usize> {
         Self::send(&self.slot, self.detached.load(Acquire), Arc::from(data))
     }
@@ -91,19 +83,6 @@ impl AsyncPublisher {
         self.detach_inner();
     }
 
-    fn __aenter__<'py>(slf: Py<Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        future_into_py(py, async move { Ok(slf) })
-    }
-    fn __aexit__<'py>(
-        &self,
-        py: Python<'py>,
-        _t: &Bound<'_, PyAny>,
-        _v: &Bound<'_, PyAny>,
-        _tb: &Bound<'_, PyAny>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        self.detach_inner();
-        future_into_py(py, async { Ok(false) })
-    }
     fn __repr__(&self) -> String {
         format!("AsyncPublisher(name={:?})", self.slot.name)
     }
@@ -151,7 +130,8 @@ async fn pull(inner: &mut Inner) -> Pulled {
     }
 }
 
-#[pyclass(name = "AsyncSubscriber", module = "oceanliner.oceanliner")]
+// Wrapped by oceanliner._async.AsyncSubscriber, which adds the cancellation barrier (`settle`).
+#[pyclass(name = "_AsyncSubscriber", module = "oceanliner.oceanliner")]
 pub struct AsyncSubscriber {
     slot: Arc<ASlot>,
     inner: Arc<Mutex<Inner>>,
@@ -203,6 +183,22 @@ impl AsyncSubscriber {
         })
     }
 
+    /// Fast path for `recv`: return a message that is already queued, without a
+    /// task round-trip. None = nothing ready (or the receiver is busy): take the slow path.
+    fn try_take<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyBytes>>> {
+        let Ok(mut g) = self.inner.try_lock() else { return Ok(None) };
+        let Some(rx) = g.rx.as_mut() else { return Err(closed_err("channel", &self.slot.name)) };
+        match rx.try_recv() {
+            Ok(m) => Ok(Some(PyBytes::new_bound(py, &m))),
+            Err(TryRecvError::Empty) => Ok(None),
+            Err(TryRecvError::Lagged(n)) => {
+                self.slot.note_lag(n);
+                Err(lag_err(n))
+            }
+            Err(TryRecvError::Closed) => Err(closed_err("channel", &self.slot.name)),
+        }
+    }
+
     /// Everything currently queued, without awaiting. Lag is skipped silently.
     fn drain<'py>(&self, py: Python<'py>) -> Vec<Bound<'py, PyBytes>> {
         let mut out = Vec::new();
@@ -252,9 +248,23 @@ impl AsyncSubscriber {
         self.release();
     }
 
-    fn __aiter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
-        slf
+    /// Cancellation barrier. Cancelling a Python `recv` aborts its Rust task
+    /// asynchronously; until that task is dropped it still holds the receiver, so
+    /// drain / queue_depth / detach would see it "busy". Called by the Python
+    /// wrapper right after a cancel: waits (bounded, GIL released) for the lock.
+    /// shortcut: gives up after ~100 ms, which only matters if another recv on
+    /// the same subscriber is legitimately pending; upgrade by tracking recvs.
+    fn settle(&self, py: Python<'_>) {
+        py.allow_threads(|| {
+            for _ in 0..2000 {
+                if self.inner.try_lock().is_ok() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_micros(50));
+            }
+        });
     }
+
     /// Ends the `async for` cleanly on close; lag and PublishersGoneError propagate.
     fn __anext__<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let (inner, slot) = (self.inner.clone(), self.slot.clone());
@@ -266,19 +276,6 @@ impl AsyncSubscriber {
         })
     }
 
-    fn __aenter__<'py>(slf: Py<Self>, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
-        future_into_py(py, async move { Ok(slf) })
-    }
-    fn __aexit__<'py>(
-        &self,
-        py: Python<'py>,
-        _t: &Bound<'_, PyAny>,
-        _v: &Bound<'_, PyAny>,
-        _tb: &Bound<'_, PyAny>,
-    ) -> PyResult<Bound<'py, PyAny>> {
-        self.release();
-        future_into_py(py, async { Ok(false) })
-    }
     fn __repr__(&self) -> String {
         format!("AsyncSubscriber(name={:?})", self.slot.name)
     }
@@ -295,7 +292,7 @@ fn check_capacity(capacity: usize) -> PyResult<()> {
 
 /// `capacity` is the ring size for the whole name, applied by whoever creates it first.
 #[pyfunction]
-#[pyo3(signature = (name, capacity = 1024))]
+#[pyo3(name = "_async_publisher", signature = (name, capacity = 1024))]
 pub fn async_publisher(name: &str, capacity: usize) -> PyResult<AsyncPublisher> {
     check_name(name)?;
     check_capacity(capacity)?;
@@ -306,7 +303,7 @@ pub fn async_publisher(name: &str, capacity: usize) -> PyResult<AsyncPublisher> 
 }
 
 #[pyfunction]
-#[pyo3(signature = (name, capacity = 1024, raise_on_publishers_gone = false))]
+#[pyo3(name = "_async_subscriber", signature = (name, capacity = 1024, raise_on_publishers_gone = false))]
 pub fn async_subscriber(name: &str, capacity: usize, raise_on_publishers_gone: bool) -> PyResult<AsyncSubscriber> {
     check_name(name)?;
     check_capacity(capacity)?;

@@ -16,27 +16,35 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
-pub enum Item {
-    Data(Arc<[u8]>),
-    /// Wake-up: publishers went from >0 to 0. Receivers re-check the count.
-    Gone,
-}
+pub type Item = Arc<[u8]>;
 
 pub struct Closed;
 
 struct SubEntry {
     id: u64,
     tx: Sender<Item>,
+    /// Cleared on detach/close so a blocked `publish_wait` stops waiting for it.
+    attached: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
-    /// Some(flag) only for subscribers created with raise_on_publishers_gone.
-    gone: Option<Arc<AtomicBool>>,
+    /// Some only for subscribers created with raise_on_publishers_gone.
+    gone: Option<Gone>,
+}
+
+/// "All publishers left" signal. Kept out of the data queue so it can never
+/// take a buffer slot or show up in queue_depth.
+#[derive(Clone)]
+pub struct Gone {
+    pub flag: Arc<AtomicBool>,
+    pub wake: Sender<()>,
 }
 
 pub struct SubParts {
     pub id: u64,
     pub rx: Receiver<Item>,
     pub dropped: Arc<AtomicU64>,
-    pub gone: Option<Arc<AtomicBool>>,
+    pub gone: Option<Gone>,
+    /// Receiving end of `Gone::wake`, for blocking waits.
+    pub wake_rx: Option<Receiver<()>>,
 }
 
 pub struct Slot {
@@ -86,15 +94,8 @@ impl Slot {
         if prev == 1 && !self.is_closed() {
             for e in self.subs.read().unwrap().iter() {
                 if let Some(g) = &e.gone {
-                    g.store(true, Release); // flag first: see Subscriber::check_gone
-                    // Only an idle (empty-queue) subscriber can be blocked and need
-                    // waking; a busy one hits the flag on its next pull. This also
-                    // stops publisher churn from filling buffers with sentinels.
-                    // shortcut: one unconsumed sentinel can still hold 1 buffer slot of
-                    // an idle gone-watching subscriber; upgrade to a separate wake channel if that matters.
-                    if e.tx.is_empty() {
-                        let _ = e.tx.try_send(Item::Gone);
-                    }
+                    g.flag.store(true, Release); // flag first: see Subscriber::check_gone
+                    let _ = g.wake.try_send(()); // full = a wake-up is already pending
                 }
             }
         }
@@ -109,14 +110,20 @@ impl Slot {
         let (tx, rx) = bounded(capacity);
         let id = self.next_id.fetch_add(1, Relaxed);
         let dropped = Arc::new(AtomicU64::new(0));
-        let gone = watch_gone.then(|| Arc::new(AtomicBool::new(false)));
-        subs.push(SubEntry { id, tx, dropped: dropped.clone(), gone: gone.clone() });
+        let (gone, wake_rx) = if watch_gone {
+            let (wake, wake_rx) = bounded(1);
+            (Some(Gone { flag: Arc::new(AtomicBool::new(false)), wake }), Some(wake_rx))
+        } else {
+            (None, None)
+        };
+        subs.push(SubEntry { id, tx, attached: Arc::new(AtomicBool::new(true)), dropped: dropped.clone(), gone: gone.clone() });
         info!(name = %self.name, subscriber_count = subs.len(), capacity, "Subscriber attached");
-        Ok(SubParts { id, rx, dropped, gone })
+        Ok(SubParts { id, rx, dropped, gone, wake_rx })
     }
 
     pub fn remove_subscriber(&self, id: u64) {
         let mut subs = self.subs.write().unwrap();
+        subs.iter().filter(|e| e.id == id).for_each(|e| e.attached.store(false, Release));
         subs.retain(|e| e.id != id);
         debug!(name = %self.name, remaining_subscribers = subs.len(), "Subscriber dropped");
     }
@@ -133,7 +140,7 @@ impl Slot {
         let msg: Arc<[u8]> = Arc::from(data);
         let (mut sent, mut skipped) = (0, 0);
         for e in subs.iter() {
-            match e.tx.try_send(Item::Data(msg.clone())) {
+            match e.tx.try_send(msg.clone()) {
                 Ok(()) => sent += 1,
                 Err(TrySendError::Full(_)) => {
                     skipped += 1;
@@ -151,12 +158,12 @@ impl Slot {
     }
 
     /// Cloned senders, for blocking fan-out outside any lock.
-    pub fn snapshot_senders(&self) -> Result<Vec<Sender<Item>>, Closed> {
+    pub fn snapshot_senders(&self) -> Result<Vec<(Sender<Item>, Arc<AtomicBool>)>, Closed> {
         let subs = self.subs.read().unwrap();
         if self.is_closed() {
             return Err(Closed);
         }
-        Ok(subs.iter().map(|e| e.tx.clone()).collect())
+        Ok(subs.iter().map(|e| (e.tx.clone(), e.attached.clone())).collect())
     }
 }
 
@@ -178,12 +185,13 @@ impl SlotOps for Slot {
         if self.closed.swap(true, AcqRel) {
             return false;
         }
-        *self.closed_at.lock().unwrap() = Some(Instant::now());
+        *self.closed_at.lock().unwrap() = Some(crate::registry::now());
+        subs.iter().for_each(|e| e.attached.store(false, Release));
         subs.clear(); // drops senders: receivers drain, then see Disconnected
         true
     }
     fn closed_for(&self) -> Option<Duration> {
-        (*self.closed_at.lock().unwrap()).map(|t| t.elapsed())
+        (*self.closed_at.lock().unwrap()).map(|t| crate::registry::now().saturating_duration_since(t))
     }
 }
 

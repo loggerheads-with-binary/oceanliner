@@ -1,0 +1,44 @@
+timer floor
+publish latency sync subs=0
+publish latency sync subs=1
+publish latency sync subs=4
+publish latency sync subs=16
+publish latency sync subs=64
+publish latency async subs=0
+publish latency async subs=1
+publish latency async subs=4
+publish latency async subs=16
+publish latency async subs=64
+await publish subs=1
+await publish subs=4
+e2e sync oceanliner gap=0us
+e2e sync queue.SimpleQueue gap=0us
+e2e async oceanliner gap=0us
+e2e async asyncio.Queue gap=0us
+e2e sync oceanliner gap=200us
+e2e sync queue.SimpleQueue gap=200us
+e2e async oceanliner gap=200us
+e2e async asyncio.Queue gap=200us
+e2e sync oceanliner gap=1000us
+e2e sync queue.SimpleQueue gap=1000us
+e2e async oceanliner gap=1000us
+e2e async asyncio.Queue gap=1000us
+throughput oceanliner payload=16 subs=1
+throughput queue.SimpleQueue payload=16 subs=1
+throughput oceanliner payload=16 subs=4
+throughput queue.SimpleQueue payload=16 subs=4
+throughput oceanliner payload=256 subs=1
+throughput queue.SimpleQueue payload=256 subs=1
+throughput oceanliner payload=256 subs=4
+throughput queue.SimpleQueue payload=256 subs=4
+throughput oceanliner payload=4096 subs=1
+throughput queue.SimpleQueue payload=4096 subs=1
+throughput oceanliner payload=4096 subs=4
+throughput queue.SimpleQueue payload=4096 subs=4
+throughput oceanliner payload=65536 subs=1
+throughput queue.SimpleQueue payload=65536 subs=1
+throughput oceanliner payload=65536 subs=4
+throughput queue.SimpleQueue payload=65536 subs=4
+control-plane ops
+
+wrote /Volumes/Juno/Dassh/oceanliner/bench/report.html

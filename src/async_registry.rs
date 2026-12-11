@@ -123,12 +123,12 @@ impl SlotOps for ASlot {
         if at.is_some() {
             return false;
         }
-        *at = Some(Instant::now());
+        *at = Some(crate::registry::now());
         *g = None; // drops the only sender: receivers drain, then see Closed
         true
     }
     fn closed_for(&self) -> Option<Duration> {
-        (*self.closed_at.lock().unwrap()).map(|t| t.elapsed())
+        (*self.closed_at.lock().unwrap()).map(|t| crate::registry::now().saturating_duration_since(t))
     }
 }
 
