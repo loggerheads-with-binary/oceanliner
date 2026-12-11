@@ -2,7 +2,10 @@
 
 use pyo3::prelude::*;
 
+mod async_pubsub;
+mod async_registry;
 mod logging;
+mod registry;
 mod sync_pubsub;
 mod sync_registry;
 
@@ -24,6 +27,16 @@ fn oceanliner(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(sync_pubsub::sweep_closed, m)?)?;
     m.add_function(wrap_pyfunction!(sync_pubsub::list_channels, m)?)?;
     m.add_function(wrap_pyfunction!(sync_pubsub::list_closed, m)?)?;
+    m.add_class::<async_pubsub::AsyncPublisher>()?;
+    m.add_class::<async_pubsub::AsyncSubscriber>()?;
+    m.add("SubscriberLagError", py.get_type_bound::<async_pubsub::SubscriberLagError>())?;
+    m.add_function(wrap_pyfunction!(async_pubsub::async_publisher, m)?)?;
+    m.add_function(wrap_pyfunction!(async_pubsub::async_subscriber, m)?)?;
+    m.add_function(wrap_pyfunction!(async_pubsub::async_close, m)?)?;
+    m.add_function(wrap_pyfunction!(async_pubsub::async_reopen, m)?)?;
+    m.add_function(wrap_pyfunction!(async_pubsub::async_sweep_closed, m)?)?;
+    m.add_function(wrap_pyfunction!(async_pubsub::async_list_channels, m)?)?;
+    m.add_function(wrap_pyfunction!(async_pubsub::async_list_closed, m)?)?;
     m.add_function(wrap_pyfunction!(logging::init_logging, m)?)?;
     Ok(())
 }

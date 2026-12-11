@@ -19,11 +19,11 @@ create_exception!(oceanliner, OceanError, PyException);
 create_exception!(oceanliner, ChannelClosedError, OceanError);
 create_exception!(oceanliner, PublishersGoneError, OceanError);
 
-fn closed_err(what: &str, name: &str) -> PyErr {
+pub(crate) fn closed_err(what: &str, name: &str) -> PyErr {
     ChannelClosedError::new_err(format!("{what} '{name}' is closed"))
 }
 
-fn check_name(name: &str) -> PyResult<()> {
+pub(crate) fn check_name(name: &str) -> PyResult<()> {
     if name.is_empty() {
         return Err(PyValueError::new_err("name must not be empty"));
     }
@@ -353,13 +353,15 @@ pub fn reopen(name: &str) -> bool {
 #[pyfunction]
 #[pyo3(signature = (older_than = 0.0))]
 pub fn sweep_closed(older_than: f64) -> PyResult<usize> {
+    Ok(REGISTRY.sweep(parse_age(older_than)?))
+}
+
+pub(crate) fn parse_age(older_than: f64) -> PyResult<Duration> {
     if !older_than.is_finite() || older_than < 0.0 {
         return Err(PyValueError::new_err("older_than must be a non-negative number of seconds"));
     }
     // try_from: a huge finite value (1e30) would panic in from_secs_f64.
-    let age = Duration::try_from_secs_f64(older_than)
-        .map_err(|_| PyValueError::new_err("older_than is too large"))?;
-    Ok(REGISTRY.sweep(age))
+    Duration::try_from_secs_f64(older_than).map_err(|_| PyValueError::new_err("older_than is too large"))
 }
 
 #[pyfunction]

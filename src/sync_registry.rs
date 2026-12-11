@@ -9,8 +9,8 @@
 //! Lock order is always registry map → slot.subs.
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
+use crate::registry::{Registry, SlotOps};
 use once_cell::sync::Lazy;
-use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -61,7 +61,7 @@ impl Slot {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Acquire)
+        SlotOps::is_closed(self)
     }
     pub fn publisher_count(&self) -> usize {
         self.publishers.load(Acquire)
@@ -158,8 +158,21 @@ impl Slot {
         }
         Ok(subs.iter().map(|e| e.tx.clone()).collect())
     }
+}
 
-    /// False if already closed.
+impl SlotOps for Slot {
+    fn create(name: &str) -> Self {
+        Slot::new(name)
+    }
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn is_closed(&self) -> bool {
+        self.closed.load(Acquire)
+    }
+    fn is_idle(&self) -> bool {
+        !self.is_closed() && self.publisher_count() == 0 && self.subscriber_count() == 0
+    }
     fn close(&self) -> bool {
         let mut subs = self.subs.write().unwrap();
         if self.closed.swap(true, AcqRel) {
@@ -169,78 +182,9 @@ impl Slot {
         subs.clear(); // drops senders: receivers drain, then see Disconnected
         true
     }
-
     fn closed_for(&self) -> Option<Duration> {
         (*self.closed_at.lock().unwrap()).map(|t| t.elapsed())
     }
 }
 
-pub struct Registry {
-    map: RwLock<HashMap<String, Arc<Slot>>>,
-}
-
-impl Registry {
-    /// Run `f` (which should attach a handle) with the slot, creating it if
-    /// needed. Runs under the map lock so `gc` cannot remove the slot between
-    /// lookup and attach.
-    pub fn with_slot<R>(&self, name: &str, f: impl FnOnce(&Arc<Slot>) -> R) -> R {
-        if let Some(s) = self.map.read().unwrap().get(name) {
-            return f(s);
-        }
-        let mut map = self.map.write().unwrap();
-        let s = map.entry(name.to_string()).or_insert_with(|| {
-            info!(name, "Channel slot created");
-            Arc::new(Slot::new(name))
-        });
-        f(s)
-    }
-
-    /// Remove `slot` if it is open and has no handles left.
-    pub fn gc(&self, slot: &Arc<Slot>) {
-        let mut map = self.map.write().unwrap();
-        let dead = !slot.is_closed() && slot.publisher_count() == 0 && slot.subscriber_count() == 0;
-        if dead && map.get(&slot.name).is_some_and(|s| Arc::ptr_eq(s, slot)) {
-            map.remove(&slot.name);
-            info!(name = %slot.name, "Channel slot GC'd");
-        }
-    }
-
-    /// Close `name` (creating a tombstone if it never existed).
-    pub fn close(&self, name: &str) {
-        let closed = self.with_slot(name, |s| s.close());
-        if closed {
-            info!(name, "Channel closed");
-        }
-    }
-
-    /// Forget the tombstone so `name` can be attached to again. Handles from
-    /// before the close stay dead. Returns whether `name` was closed.
-    pub fn reopen(&self, name: &str) -> bool {
-        let mut map = self.map.write().unwrap();
-        let was_closed = map.get(name).is_some_and(|s| s.is_closed());
-        if was_closed {
-            map.remove(name);
-            info!(name, "Channel reopened");
-        }
-        was_closed
-    }
-
-    /// Drop tombstones closed at least `older_than` ago. Returns how many.
-    pub fn sweep(&self, older_than: Duration) -> usize {
-        let mut map = self.map.write().unwrap();
-        let before = map.len();
-        map.retain(|_, s| !s.closed_for().is_some_and(|age| age >= older_than));
-        let n = before - map.len();
-        if n > 0 {
-            info!(removed = n, "Swept closed channels");
-        }
-        n
-    }
-
-    pub fn list(&self, closed: bool) -> Vec<String> {
-        let map = self.map.read().unwrap();
-        map.iter().filter(|(_, s)| s.is_closed() == closed).map(|(k, _)| k.clone()).collect()
-    }
-}
-
-pub static REGISTRY: Lazy<Registry> = Lazy::new(|| Registry { map: RwLock::new(HashMap::new()) });
+pub static REGISTRY: Lazy<Registry<Slot>> = Lazy::new(Registry::new);

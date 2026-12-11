@@ -16,3 +16,4 @@ def name() -> str:
 @pytest.fixture(autouse=True)
 def _clean() -> None:
     oceanliner.sweep_closed(0)
+    oceanliner.async_sweep_closed(0)

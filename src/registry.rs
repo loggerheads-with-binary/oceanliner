@@ -1,0 +1,88 @@
+//! Name → slot map shared by the sync and async sides (each side has its own
+//! instance, so the two never see each other). Lock order: map → slot internals.
+
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+use std::time::Duration;
+use tracing::info;
+
+pub trait SlotOps: Send + Sync + 'static {
+    fn create(name: &str) -> Self;
+    fn name(&self) -> &str;
+    fn is_closed(&self) -> bool;
+    /// Open and no handles attached: safe to forget.
+    fn is_idle(&self) -> bool;
+    /// False if it was already closed.
+    fn close(&self) -> bool;
+    fn closed_for(&self) -> Option<Duration>;
+}
+
+pub struct Registry<S> {
+    map: RwLock<HashMap<String, Arc<S>>>,
+}
+
+impl<S: SlotOps> Registry<S> {
+    pub fn new() -> Self {
+        Registry { map: RwLock::new(HashMap::new()) }
+    }
+
+    /// Run `f` (which should attach a handle) with the slot, creating it if
+    /// needed. Runs under the map lock so `gc` cannot remove the slot between
+    /// lookup and attach.
+    pub fn with_slot<R>(&self, name: &str, f: impl FnOnce(&Arc<S>) -> R) -> R {
+        if let Some(s) = self.map.read().unwrap().get(name) {
+            return f(s);
+        }
+        let mut map = self.map.write().unwrap();
+        let s = map.entry(name.to_string()).or_insert_with(|| {
+            info!(name, "Channel slot created");
+            Arc::new(S::create(name))
+        });
+        f(s)
+    }
+
+    /// Remove `slot` if it is open and has no handles left.
+    pub fn gc(&self, slot: &Arc<S>) {
+        let mut map = self.map.write().unwrap();
+        if slot.is_idle() && map.get(slot.name()).is_some_and(|s| Arc::ptr_eq(s, slot)) {
+            map.remove(slot.name());
+            info!(name = slot.name(), "Channel slot GC'd");
+        }
+    }
+
+    /// Close `name` (creating a tombstone if it never existed).
+    pub fn close(&self, name: &str) {
+        if self.with_slot(name, |s| s.close()) {
+            info!(name, "Channel closed");
+        }
+    }
+
+    /// Forget the tombstone so `name` can be attached to again. Handles from
+    /// before the close stay dead. Returns whether `name` was closed.
+    pub fn reopen(&self, name: &str) -> bool {
+        let mut map = self.map.write().unwrap();
+        let was_closed = map.get(name).is_some_and(|s| s.is_closed());
+        if was_closed {
+            map.remove(name);
+            info!(name, "Channel reopened");
+        }
+        was_closed
+    }
+
+    /// Drop tombstones closed at least `older_than` ago. Returns how many.
+    pub fn sweep(&self, older_than: Duration) -> usize {
+        let mut map = self.map.write().unwrap();
+        let before = map.len();
+        map.retain(|_, s| !s.closed_for().is_some_and(|age| age >= older_than));
+        let n = before - map.len();
+        if n > 0 {
+            info!(removed = n, "Swept closed channels");
+        }
+        n
+    }
+
+    pub fn list(&self, closed: bool) -> Vec<String> {
+        let map = self.map.read().unwrap();
+        map.iter().filter(|(_, s)| s.is_closed() == closed).map(|(k, _)| k.clone()).collect()
+    }
+}
