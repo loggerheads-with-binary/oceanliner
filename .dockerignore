@@ -1,0 +1,11 @@
+.git
+target
+**/__pycache__
+**/*.so
+**/*.pyd
+.pytest_cache
+.mypy_cache
+.venv
+bench/results
+benchmarks
+tests/sim/bugs/*-seed*.json

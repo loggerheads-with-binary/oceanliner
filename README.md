@@ -270,6 +270,18 @@ oceanliner.configure_logging(level="DEBUG", fmt="json")   # fmt: "text" (default
 Messages are `bytes`. Handles are in-process only and cannot be pickled or sent
 to another process.
 
+## Performance
+
+Measured against `queue.SimpleQueue`, pypubsub, blinker, ZeroMQ and Redis (same Docker run;
+green = best in each column):
+
+![Benchmark scorecard](benchmarks/charts/00_scorecard.png)
+
+oceanliner is within ~1.5× of a bare queue while adding names, fan-out and close
+semantics, and is 100–600× faster than ZeroMQ/Redis for fan-out (inside one process).
+For Pydantic models, the object channel beats JSON-bytes by 9× (tiny) to ~870× (1000 lines).
+The decision guide, all charts and how to reproduce are in [benchmarks/](benchmarks/README.md).
+
 ## Building from source
 
 Requires Rust ≥ 1.75, Python 3.10–3.12 and [maturin](https://www.maturin.rs) ≥ 1.4.

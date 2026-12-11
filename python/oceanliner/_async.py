@@ -19,6 +19,8 @@ from typing import Any, Callable, Self
 
 from oceanliner import oceanliner as _ext
 
+YIELD_EVERY = 64
+
 __all__ = [
     "AsyncPublisher", "AsyncSubscriber", "async_publisher", "async_subscriber",
     "AsyncObjectPublisher", "AsyncObjectSubscriber", "async_object_publisher", "async_object_subscriber",
@@ -26,15 +28,21 @@ __all__ = [
 
 
 class AsyncPublisher:
-    __slots__ = ("_i",)
+    __slots__ = ("_i", "_n")
 
     def __init__(self, inner: _ext._AsyncPublisher) -> None:
         self._i = inner
+        self._n = 0
 
     async def publish(self, data: bytes) -> int:
-        """Broadcast; returns how many subscribers it reached. Slow ones get SubscriberLagError."""
+        """Broadcast; returns how many subscribers it reached. Slow ones get SubscriberLagError.
+
+        Yields to the event loop every ``YIELD_EVERY`` calls, so a tight producer loop
+        cannot starve consumers while a single publish stays cheap."""
         n = self._i.publish_sync(data)
-        await asyncio.sleep(0)
+        self._n += 1
+        if not self._n % YIELD_EVERY:
+            await asyncio.sleep(0)
         return n
 
     def publish_sync(self, data: bytes) -> int:
@@ -153,7 +161,9 @@ class AsyncObjectPublisher(AsyncPublisher):
 
     async def publish(self, obj: Any) -> int:  # type: ignore[override]
         n = self._i.publish_sync(obj)
-        await asyncio.sleep(0)
+        self._n += 1
+        if not self._n % YIELD_EVERY:
+            await asyncio.sleep(0)
         return n
 
     def publish_sync(self, obj: Any) -> int:  # type: ignore[override]

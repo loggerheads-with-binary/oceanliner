@@ -1,0 +1,23 @@
+# See the header of Dockerfile for the commands.
+services:
+  tests:
+    build: { context: ., target: test }
+
+  redis:
+    image: redis:7-alpine
+    # no persistence, and no output-buffer limit so the benchmark's burst tests are lossless
+    command: redis-server --save "" --appendonly no --client-output-buffer-limit "pubsub 0 0 0"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 2s
+      retries: 15
+
+  bench:
+    build: { context: ., target: bench }
+    depends_on:
+      redis: { condition: service_healthy }
+    environment:
+      REDIS_URL: redis://redis:6379
+    # No bind mount: results stay in the container's /out and scripts/bench.sh copies them out
+    # (bind mounts from some external volumes are read-only for containers).
