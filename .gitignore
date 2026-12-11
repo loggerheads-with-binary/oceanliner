@@ -11,3 +11,5 @@ python/oceanliner/oceanliner*.so
 python/oceanliner/oceanliner*.pyd
 Cargo.lock
 uv.lock
+.hypothesis/
+.benchmarks/
