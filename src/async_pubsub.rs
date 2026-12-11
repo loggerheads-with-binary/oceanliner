@@ -14,15 +14,21 @@ use pyo3::types::PyTuple;
 use pyo3_async_runtimes::tokio::future_into_py;
 use std::sync::atomic::{AtomicBool, Ordering::*};
 use std::sync::Arc;
-use tokio::sync::{broadcast, broadcast::error::{RecvError, TryRecvError}, watch, Mutex};
+use tokio::sync::{
+    broadcast,
+    broadcast::error::{RecvError, TryRecvError},
+    watch, Mutex,
+};
 use tracing::debug;
 
 create_exception!(oceanliner, SubscriberLagError, OceanError);
 
 fn lag_err(n: u64) -> PyErr {
-    let e = SubscriberLagError::new_err(format!("subscriber lagged: missed {n} message(s); call resubscribe()"));
-    Python::with_gil(|py| {
-        let _ = e.value_bound(py).setattr("lagged_by", n);
+    let e = SubscriberLagError::new_err(format!(
+        "subscriber lagged: missed {n} message(s); call resubscribe()"
+    ));
+    Python::attach(|py| {
+        let _ = e.value(py).setattr("lagged_by", n);
     });
     e
 }
@@ -39,10 +45,14 @@ impl<P: Payload> APubCore<P> {
     pub fn attach(name: &str, capacity: usize) -> PyResult<Self> {
         check_name(name)?;
         check_capacity(capacity)?;
-        let r = P::async_registry().with_slot(name, |s| s.add_publisher(capacity).map(|n| (s.clone(), n)));
+        let r = P::async_registry()
+            .with_slot(name, |s| s.add_publisher(capacity).map(|n| (s.clone(), n)));
         let (slot, n) = r.map_err(|Closed| closed_err("channel", name))?;
         tracing::info!(name, publisher_count = n, "Async publisher attached");
-        Ok(APubCore { slot, detached: AtomicBool::new(false) })
+        Ok(APubCore {
+            slot,
+            detached: AtomicBool::new(false),
+        })
     }
 
     fn detach(&self) {
@@ -57,7 +67,9 @@ impl<P: Payload> APubCore<P> {
         if self.detached.load(Acquire) {
             return Err(closed_err("channel", &self.slot.name));
         }
-        self.slot.publish(msg, len).map_err(|Closed| closed_err("channel", &self.slot.name))
+        self.slot
+            .publish(msg, len)
+            .map_err(|Closed| closed_err("channel", &self.slot.name))
     }
 }
 
@@ -106,7 +118,7 @@ macro_rules! async_publisher_class {
 
 // Wrapped by oceanliner._async.AsyncPublisher (awaitable `publish`, async context manager).
 async_publisher_class!(AsyncPublisher, "_AsyncPublisher", Bytes, data: &[u8], Arc::from(data), data.len());
-async_publisher_class!(AsyncObjPublisher, "_AsyncObjectPublisher", Obj, obj: PyObject, Arc::new(obj), 0);
+async_publisher_class!(AsyncObjPublisher, "_AsyncObjectPublisher", Obj, obj: Py<PyAny>, Arc::new(obj), 0);
 
 // ── Subscriber ───────────────────────────────────────────────────────────────
 
@@ -135,8 +147,12 @@ fn map_recv<P>(r: Result<P, RecvError>) -> Pulled<P> {
 /// change, so a channel that never had a publisher never raises.
 async fn pull<P: Clone>(inner: &mut Inner<P>) -> Pulled<P> {
     let Inner { rx, gone } = inner;
-    let Some(rx) = rx.as_mut() else { return Pulled::Closed };
-    let Some(w) = gone.as_mut() else { return map_recv(rx.recv().await) };
+    let Some(rx) = rx.as_mut() else {
+        return Pulled::Closed;
+    };
+    let Some(w) = gone.as_mut() else {
+        return map_recv(rx.recv().await);
+    };
     loop {
         tokio::select! {
             biased;
@@ -161,10 +177,14 @@ impl<P: Payload> ASubCore<P> {
         check_name(name)?;
         check_capacity(capacity)?;
         let r = P::async_registry().with_slot(name, |s| {
-            s.add_subscriber(capacity, raise_on_publishers_gone).map(|(rx, gone)| (s.clone(), rx, gone))
+            s.add_subscriber(capacity, raise_on_publishers_gone)
+                .map(|(rx, gone)| (s.clone(), rx, gone))
         });
         let (slot, rx, gone) = r.map_err(|Closed| closed_err("channel", name))?;
-        Ok(ASubCore { slot, inner: Arc::new(Mutex::new(Inner { rx: Some(rx), gone })) })
+        Ok(ASubCore {
+            slot,
+            inner: Arc::new(Mutex::new(Inner { rx: Some(rx), gone })),
+        })
     }
 
     fn into_result(slot: &ASlot<P>, p: Pulled<P>) -> PyResult<P> {
@@ -199,15 +219,19 @@ impl<P: Payload> ASubCore<P> {
         future_into_py(py, async move {
             match pull(&mut *inner.lock().await).await {
                 Pulled::Closed if end_on_close => Err(PyStopAsyncIteration::new_err(())),
-                p => Self::into_result(&slot, p).map(|m| Python::with_gil(|py| m.into_py_obj(py))),
+                p => Self::into_result(&slot, p).map(|m| Python::attach(|py| m.into_py_obj(py))),
             }
         })
     }
 
     /// `Ok(None)`: nothing ready (or the receiver is busy): take the slow path.
     fn try_take(&self) -> PyResult<Option<P>> {
-        let Ok(mut g) = self.inner.try_lock() else { return Ok(None) };
-        let Some(rx) = g.rx.as_mut() else { return Err(closed_err("channel", &self.slot.name)) };
+        let Ok(mut g) = self.inner.try_lock() else {
+            return Ok(None);
+        };
+        let Some(rx) = g.rx.as_mut() else {
+            return Err(closed_err("channel", &self.slot.name));
+        };
         match rx.try_recv() {
             Ok(m) => Ok(Some(m)),
             Err(TryRecvError::Empty) => Ok(None),
@@ -254,11 +278,15 @@ impl<P: Payload> ASubCore<P> {
 
     fn queue_depth(&self) -> usize {
         // Locked means a recv is waiting, i.e. the queue is empty.
-        self.inner.try_lock().ok().and_then(|g| g.rx.as_ref().map(|r| r.len())).unwrap_or(0)
+        self.inner
+            .try_lock()
+            .ok()
+            .and_then(|g| g.rx.as_ref().map(|r| r.len()))
+            .unwrap_or(0)
     }
 
     fn settle(&self, py: Python<'_>) {
-        py.allow_threads(|| {
+        py.detach(|| {
             for _ in 0..2000 {
                 if self.inner.try_lock().is_ok() {
                     return;
@@ -290,13 +318,17 @@ macro_rules! async_subscriber_class {
 
             /// Fast path for `recv`: return a message that is already queued, without a
             /// task round-trip. None = nothing ready (or the receiver is busy): take the slow path.
-            fn try_take(&self, py: Python<'_>) -> PyResult<Option<PyObject>> {
+            fn try_take(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
                 Ok(self.c.try_take()?.map(|m| ($wrap)(py, m.into_py_obj(py))))
             }
 
             /// Everything currently queued, without awaiting.
-            fn drain(&self, py: Python<'_>) -> Vec<PyObject> {
-                self.c.drain().into_iter().map(|m| m.into_py_obj(py)).collect()
+            fn drain(&self, py: Python<'_>) -> Vec<Py<PyAny>> {
+                self.c
+                    .drain()
+                    .into_iter()
+                    .map(|m| m.into_py_obj(py))
+                    .collect()
             }
 
             /// Jump to the current head after a SubscriberLagError. Messages in between
@@ -345,16 +377,22 @@ macro_rules! async_subscriber_class {
 pub struct AsyncSubscriber {
     c: ASubCore<Bytes>,
 }
-async_subscriber_class!(AsyncSubscriber, "_AsyncSubscriber", |_: Python<'_>, o: PyObject| o);
+async_subscriber_class!(
+    AsyncSubscriber,
+    "_AsyncSubscriber",
+    |_: Python<'_>, o: Py<PyAny>| o
+);
 
 // Wrapped by oceanliner._async.AsyncObjectSubscriber (adds the optional copier).
 #[pyclass(name = "_AsyncObjectSubscriber", module = "oceanliner.oceanliner")]
 pub struct AsyncObjSubscriber {
     c: ASubCore<Obj>,
 }
-async_subscriber_class!(AsyncObjSubscriber, "_AsyncObjectSubscriber", |py: Python<'_>, o: PyObject| {
-    PyTuple::new_bound(py, [o]).into_any().unbind()
-});
+async_subscriber_class!(
+    AsyncObjSubscriber,
+    "_AsyncObjectSubscriber",
+    |py: Python<'_>, o: Py<PyAny>| { PyTuple::new(py, [o]).expect("1-tuple").into_any().unbind() }
+);
 
 // ── free functions ───────────────────────────────────────────────────────────
 
@@ -369,23 +407,39 @@ fn check_capacity(capacity: usize) -> PyResult<()> {
 #[pyfunction]
 #[pyo3(name = "_async_publisher", signature = (name, capacity = 1024))]
 pub fn async_publisher(name: &str, capacity: usize) -> PyResult<AsyncPublisher> {
-    Ok(AsyncPublisher { c: APubCore::attach(name, capacity)? })
+    Ok(AsyncPublisher {
+        c: APubCore::attach(name, capacity)?,
+    })
 }
 
 #[pyfunction]
 #[pyo3(name = "_async_object_publisher", signature = (name, capacity = 1024))]
 pub fn async_object_publisher(name: &str, capacity: usize) -> PyResult<AsyncObjPublisher> {
-    Ok(AsyncObjPublisher { c: APubCore::attach(name, capacity)? })
+    Ok(AsyncObjPublisher {
+        c: APubCore::attach(name, capacity)?,
+    })
 }
 
 #[pyfunction]
 #[pyo3(name = "_async_subscriber", signature = (name, capacity = 1024, raise_on_publishers_gone = false))]
-pub fn async_subscriber(name: &str, capacity: usize, raise_on_publishers_gone: bool) -> PyResult<AsyncSubscriber> {
-    Ok(AsyncSubscriber { c: ASubCore::attach(name, capacity, raise_on_publishers_gone)? })
+pub fn async_subscriber(
+    name: &str,
+    capacity: usize,
+    raise_on_publishers_gone: bool,
+) -> PyResult<AsyncSubscriber> {
+    Ok(AsyncSubscriber {
+        c: ASubCore::attach(name, capacity, raise_on_publishers_gone)?,
+    })
 }
 
 #[pyfunction]
 #[pyo3(name = "_async_object_subscriber", signature = (name, capacity = 1024, raise_on_publishers_gone = false))]
-pub fn async_object_subscriber(name: &str, capacity: usize, raise_on_publishers_gone: bool) -> PyResult<AsyncObjSubscriber> {
-    Ok(AsyncObjSubscriber { c: ASubCore::attach(name, capacity, raise_on_publishers_gone)? })
+pub fn async_object_subscriber(
+    name: &str,
+    capacity: usize,
+    raise_on_publishers_gone: bool,
+) -> PyResult<AsyncObjSubscriber> {
+    Ok(AsyncObjSubscriber {
+        c: ASubCore::attach(name, capacity, raise_on_publishers_gone)?,
+    })
 }

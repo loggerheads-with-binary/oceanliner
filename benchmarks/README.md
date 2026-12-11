@@ -1,7 +1,7 @@
 # oceanliner benchmarks: which one should I use?
 
 Everything here was measured in one Docker run (Linux, aarch64, 10 vCPUs, Python 3.12) against the
-alternatives people actually reach for. Raw numbers: [RESULTS.md](RESULTS.md) · data: [results.json](results.json) ·
+alternatives people actually reach for. Raw numbers: [RESULTS.md](RESULTS.md) · data: [results.json](https://github.com/loggerheads-with-binary/oceanliner/blob/main/benchmarks/results.json) ·
 re-run: `scripts/bench.sh` (see [Reproduce](#reproduce)).
 
 ## The 30-second decision

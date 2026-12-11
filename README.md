@@ -2,12 +2,13 @@
 
 **Named in-process pub/sub · Rust core · Sync + asyncio · Zero network**
 
-![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12-3776AB?style=flat-square)
+[![PyPI](https://img.shields.io/pypi/v/oceanliner?style=flat-square)](https://pypi.org/project/oceanliner/)
+![Python](https://img.shields.io/badge/python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13%20%7C%203.14-3776AB?style=flat-square)
 ![Core](https://img.shields.io/badge/core-Rust%20(PyO3)-DEA584?style=flat-square)
 ![Transport](https://img.shields.io/badge/transport-in--process-2ea44f?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)
 
-[Quick start](#quick-start) · [Async](#async) · [Closing channels](#closing-channels) · [Slow subscribers](#slow-subscribers) · [API](#api-reference) · [Building](#building-from-source)
+[Docs](https://loggerheads-with-binary.github.io/oceanliner/stable/) ([all versions](https://loggerheads-with-binary.github.io/oceanliner/versions.html)) · [Quick start](#quick-start) · [Async](#async) · [Closing channels](#closing-channels) · [Slow subscribers](#slow-subscribers) · [API](#api-reference) · [Building](#building-from-source)
 
 * * *
 
@@ -29,8 +30,8 @@ pub.publish(b"order-123")
 assert sub.recv() == b"order-123"
 ```
 
-> **Status:** `0.1.0`, not yet published to PyPI. Sync and async APIs are complete.
-> Sibling of [ferryboat](../comms/ferryboat), which gives you point-to-point
+> **Status:** `0.1.0`, available on [PyPI](https://pypi.org/project/oceanliner/). Sync and async APIs are complete.
+> Sibling of [ferryboat](https://github.com/loggerheads-with-binary/ferryboat), which gives you point-to-point
 > channels by passing `(tx, rx)` handles instead of names.
 
 ## Why oceanliner
@@ -49,6 +50,10 @@ assert sub.recv() == b"order-123"
 subscribers, or wildcard topics. Use Redis or NATS for those.
 
 ## Quick start
+
+```bash
+pip install oceanliner
+```
 
 ```python
 import threading
@@ -280,11 +285,11 @@ green = best in each column):
 oceanliner is within ~1.5× of a bare queue while adding names, fan-out and close
 semantics, and is 100–600× faster than ZeroMQ/Redis for fan-out (inside one process).
 For Pydantic models, the object channel beats JSON-bytes by 9× (tiny) to ~870× (1000 lines).
-The decision guide, all charts and how to reproduce are in [benchmarks/](benchmarks/README.md).
+The decision guide, all charts and how to reproduce are in [benchmarks/](https://github.com/loggerheads-with-binary/oceanliner/blob/main/benchmarks/README.md).
 
 ## Building from source
 
-Requires Rust ≥ 1.75, Python 3.10–3.12 and [maturin](https://www.maturin.rs) ≥ 1.4.
+Requires Rust ≥ 1.85, Python 3.10–3.14 and [maturin](https://www.maturin.rs) ≥ 1.4.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
@@ -309,4 +314,4 @@ maturin build --release      # wheel only, into target/wheels/
 
 ## License
 
-MIT
+MIT, see [LICENSE](https://github.com/loggerheads-with-binary/oceanliner/blob/main/LICENSE).

@@ -3,6 +3,7 @@
 import asyncio
 import copy
 import pickle
+import sys
 
 import pytest
 
@@ -149,6 +150,8 @@ async def test_state_is_exact_immediately_after_a_cancelled_recv(name, how, then
             with pytest.raises(asyncio.TimeoutError):
                 await asyncio.wait_for(sub.recv(), 0.001)
         elif how == "timeout_cm":
+            if sys.version_info < (3, 11):
+                pytest.skip("asyncio.timeout needs Python 3.11+")
             with pytest.raises(TimeoutError):
                 async with asyncio.timeout(0.001):
                     await sub.recv()

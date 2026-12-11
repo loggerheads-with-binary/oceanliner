@@ -1,0 +1,86 @@
+name: docs
+
+# Independent of the release workflow: a failing test run does not block docs.
+on:
+  push:
+    branches: [main]
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docs-build
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.label.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: label
+        env:
+          EVENT: ${{ github.event_name }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          if [ "$EVENT" = "release" ]; then
+            echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=dev" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # autodoc imports the package; pip builds the Rust extension via maturin.
+      - run: pip install ".[docs]"
+      - run: sphinx-build -W -b html docs _site
+      - uses: actions/upload-artifact@v4
+        with:
+          name: docs
+          path: _site
+
+  deploy:
+    needs: build
+    # Release builds always deploy. Other runs deploy only from main, never from a feature branch.
+    if: github.event_name == 'release' || github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # push to the gh-pages branch
+    concurrency:
+      group: docs-deploy
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: source
+      - uses: actions/download-artifact@v4
+        with:
+          name: docs
+          path: build
+      - name: Update gh-pages
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          REPO_URL: https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git
+        run: |
+          set -euo pipefail
+          if git ls-remote --exit-code --heads "$REPO_URL" gh-pages >/dev/null 2>&1; then
+            git clone --quiet --depth 1 --branch gh-pages "$REPO_URL" site
+          else
+            git init --quiet -b gh-pages site
+            git -C site remote add origin "$REPO_URL"
+          fi
+          python3 source/scripts/publish_docs.py --site site --build build --label "$VERSION"
+          cd site
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No documentation changes to publish."
+            exit 0
+          fi
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit --quiet -m "docs: publish $VERSION"
+          git push --quiet origin HEAD:gh-pages

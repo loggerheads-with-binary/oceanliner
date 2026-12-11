@@ -15,9 +15,12 @@ from __future__ import annotations
 
 import asyncio
 from types import TracebackType
-from typing import Any, Callable, Self
+from typing import TYPE_CHECKING, Any, Callable
 
 from oceanliner import oceanliner as _ext
+
+if TYPE_CHECKING:
+    from typing import Self  # 3.11+; annotations are strings under __future__ annotations
 
 YIELD_EVERY = 64
 

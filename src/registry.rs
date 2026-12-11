@@ -4,8 +4,8 @@
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use std::collections::HashMap;
-use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tracing::info;
 
@@ -22,21 +22,21 @@ pub fn advance_clock(d: Duration) {
 }
 
 /// What a channel carries. Bytes channels move `Arc<[u8]>`; object channels move
-/// `Arc<PyObject>` (shared by reference, never pickled). Each payload type has its
+/// `Arc<Py<PyAny>>` (shared by reference, never pickled). Each payload type has its
 /// own sync and async registry, so the four kinds never see each other.
 pub trait Payload: Clone + Send + Sync + 'static {
     /// The Python object a subscriber receives for this payload (before any copier).
-    fn into_py_obj(self, py: Python<'_>) -> PyObject;
+    fn into_py_obj(self, py: Python<'_>) -> Py<PyAny>;
     fn sync_registry() -> &'static Registry<crate::sync_registry::Slot<Self>>;
     fn async_registry() -> &'static Registry<crate::async_registry::ASlot<Self>>;
 }
 
 pub type Bytes = Arc<[u8]>;
-pub type Obj = Arc<pyo3::PyObject>;
+pub type Obj = Arc<pyo3::Py<PyAny>>;
 
 impl Payload for Bytes {
-    fn into_py_obj(self, py: Python<'_>) -> PyObject {
-        PyBytes::new_bound(py, &self).into_any().unbind()
+    fn into_py_obj(self, py: Python<'_>) -> Py<PyAny> {
+        PyBytes::new(py, &self).into_any().unbind()
     }
     fn sync_registry() -> &'static Registry<crate::sync_registry::Slot<Self>> {
         &crate::sync_registry::REGISTRY
@@ -47,7 +47,7 @@ impl Payload for Bytes {
 }
 
 impl Payload for Obj {
-    fn into_py_obj(self, py: Python<'_>) -> PyObject {
+    fn into_py_obj(self, py: Python<'_>) -> Py<PyAny> {
         self.clone_ref(py)
     }
     fn sync_registry() -> &'static Registry<crate::sync_registry::Slot<Self>> {
@@ -75,7 +75,9 @@ pub struct Registry<S> {
 
 impl<S: SlotOps> Registry<S> {
     pub fn new() -> Self {
-        Registry { map: RwLock::new(HashMap::new()) }
+        Registry {
+            map: RwLock::new(HashMap::new()),
+        }
     }
 
     /// Run `f` (which should attach a handle) with the slot, creating it if
@@ -135,7 +137,11 @@ impl<S: SlotOps> Registry<S> {
 
     pub fn list(&self, closed: bool) -> Vec<String> {
         let map = self.map.read().unwrap();
-        let mut v: Vec<String> = map.iter().filter(|(_, s)| s.is_closed() == closed).map(|(k, _)| k.clone()).collect();
+        let mut v: Vec<String> = map
+            .iter()
+            .filter(|(_, s)| s.is_closed() == closed)
+            .map(|(k, _)| k.clone())
+            .collect();
         v.sort(); // deterministic output (HashMap order is random)
         v
     }

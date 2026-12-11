@@ -35,7 +35,11 @@ impl<P: Clone + Send + 'static> ASlot<P> {
 
     /// The broadcast sender is created lazily by the first attach so the
     /// requested capacity can be applied (`create` has no capacity argument).
-    fn ensure_tx<'a>(&self, guard: &'a mut Option<broadcast::Sender<P>>, capacity: usize) -> &'a broadcast::Sender<P> {
+    fn ensure_tx<'a>(
+        &self,
+        guard: &'a mut Option<broadcast::Sender<P>>,
+        capacity: usize,
+    ) -> &'a broadcast::Sender<P> {
         guard.get_or_insert_with(|| {
             info!(name = %self.name, capacity, "Async channel created");
             broadcast::channel(capacity).0
@@ -47,7 +51,11 @@ impl<P: Clone + Send + 'static> ASlot<P> {
     }
 
     pub fn subscriber_count(&self) -> usize {
-        self.tx.read().unwrap().as_ref().map_or(0, |t| t.receiver_count())
+        self.tx
+            .read()
+            .unwrap()
+            .as_ref()
+            .map_or(0, |t| t.receiver_count())
     }
 
     pub fn add_publisher(&self, capacity: usize) -> Result<usize, Closed> {
@@ -126,7 +134,8 @@ impl<P: Clone + Send + 'static> SlotOps for ASlot<P> {
         true
     }
     fn closed_for(&self) -> Option<Duration> {
-        (*self.closed_at.lock().unwrap()).map(|t| crate::registry::now().saturating_duration_since(t))
+        (*self.closed_at.lock().unwrap())
+            .map(|t| crate::registry::now().saturating_duration_since(t))
     }
 }
 

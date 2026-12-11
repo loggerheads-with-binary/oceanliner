@@ -35,7 +35,9 @@ fn make_out(format: &str) -> Result<Out, String> {
     match format {
         "text" => Ok(writer.boxed()),
         "json" => Ok(writer.json().with_current_span(false).boxed()),
-        other => Err(format!("invalid log format '{other}' — expected text or json")),
+        other => Err(format!(
+            "invalid log format '{other}' — expected text or json"
+        )),
     }
 }
 

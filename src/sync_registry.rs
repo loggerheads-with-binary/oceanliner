@@ -9,8 +9,8 @@
 //!
 //! Lock order is always registry map → slot.subs.
 
-use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use crate::registry::{Bytes, Obj, Registry, SlotOps};
+use crossbeam_channel::{bounded, Receiver, Sender, TrySendError};
 use once_cell::sync::Lazy;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, RwLock};
@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
 pub struct Closed;
+
+/// Cloned fan-out senders with their `attached` flags.
+pub type SenderSnapshot<P> = Vec<(Sender<P>, Arc<AtomicBool>)>;
 
 struct SubEntry<P> {
     id: u64,
@@ -111,18 +114,38 @@ impl<P> Slot<P> {
         let dropped = Arc::new(AtomicU64::new(0));
         let (gone, wake_rx) = if watch_gone {
             let (wake, wake_rx) = bounded(1);
-            (Some(Gone { flag: Arc::new(AtomicBool::new(false)), wake }), Some(wake_rx))
+            (
+                Some(Gone {
+                    flag: Arc::new(AtomicBool::new(false)),
+                    wake,
+                }),
+                Some(wake_rx),
+            )
         } else {
             (None, None)
         };
-        subs.push(SubEntry { id, tx, attached: Arc::new(AtomicBool::new(true)), dropped: dropped.clone(), gone: gone.clone() });
+        subs.push(SubEntry {
+            id,
+            tx,
+            attached: Arc::new(AtomicBool::new(true)),
+            dropped: dropped.clone(),
+            gone: gone.clone(),
+        });
         info!(name = %self.name, subscriber_count = subs.len(), capacity, "Subscriber attached");
-        Ok(SubParts { id, rx, dropped, gone, wake_rx })
+        Ok(SubParts {
+            id,
+            rx,
+            dropped,
+            gone,
+            wake_rx,
+        })
     }
 
     pub fn remove_subscriber(&self, id: u64) {
         let mut subs = self.subs.write().unwrap();
-        subs.iter().filter(|e| e.id == id).for_each(|e| e.attached.store(false, Release));
+        subs.iter()
+            .filter(|e| e.id == id)
+            .for_each(|e| e.attached.store(false, Release));
         subs.retain(|e| e.id != id);
         debug!(name = %self.name, remaining_subscribers = subs.len(), "Subscriber dropped");
     }
@@ -161,12 +184,15 @@ impl<P> Slot<P> {
     }
 
     /// Cloned senders, for blocking fan-out outside any lock.
-    pub fn snapshot_senders(&self) -> Result<Vec<(Sender<P>, Arc<AtomicBool>)>, Closed> {
+    pub fn snapshot_senders(&self) -> Result<SenderSnapshot<P>, Closed> {
         let subs = self.subs.read().unwrap();
         if self.is_closed() {
             return Err(Closed);
         }
-        Ok(subs.iter().map(|e| (e.tx.clone(), e.attached.clone())).collect())
+        Ok(subs
+            .iter()
+            .map(|e| (e.tx.clone(), e.attached.clone()))
+            .collect())
     }
 }
 
@@ -194,7 +220,8 @@ impl<P: Send + Sync + 'static> SlotOps for Slot<P> {
         true
     }
     fn closed_for(&self) -> Option<Duration> {
-        (*self.closed_at.lock().unwrap()).map(|t| crate::registry::now().saturating_duration_since(t))
+        (*self.closed_at.lock().unwrap())
+            .map(|t| crate::registry::now().saturating_duration_since(t))
     }
 }
 

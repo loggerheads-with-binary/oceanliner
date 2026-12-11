@@ -1,6 +1,6 @@
 //! Sync publisher / subscriber handles over `sync_registry`.
 //!
-//! Blocking calls release the GIL via `allow_threads`. `crossbeam_channel`'s
+//! Blocking calls release the GIL via `detach`. `crossbeam_channel`'s
 //! `Receiver` is `Sync`, so no mutex is needed and `queue_depth` never waits
 //! behind a blocked `recv`.
 
@@ -48,7 +48,10 @@ impl<P: Payload> PubCore<P> {
         let r = P::sync_registry().with_slot(name, |s| s.add_publisher().map(|n| (s.clone(), n)));
         let (slot, n) = r.map_err(|Closed| closed_err("channel", name))?;
         tracing::info!(name, publisher_count = n, "Publisher attached");
-        Ok(PubCore { slot, detached: AtomicBool::new(false) })
+        Ok(PubCore {
+            slot,
+            detached: AtomicBool::new(false),
+        })
     }
 
     fn detach(&self) {
@@ -74,7 +77,12 @@ impl<P: Payload> PubCore<P> {
             .map_err(|Closed| closed_err("channel", &self.slot.name))
     }
 
-    fn publish_wait(&self, py: Python<'_>, make: impl FnOnce() -> P, timeout_ms: Option<u64>) -> PyResult<usize> {
+    fn publish_wait(
+        &self,
+        py: Python<'_>,
+        make: impl FnOnce() -> P,
+        timeout_ms: Option<u64>,
+    ) -> PyResult<usize> {
         self.live()?;
         let senders = self
             .slot
@@ -104,13 +112,15 @@ impl<P: Payload> PubCore<P> {
         let mut timed_out = false;
         if first_full < senders.len() {
             let rest = &senders[first_full..];
-            let (more, t) = py.allow_threads(|| {
+            let (more, t) = py.detach(|| {
                 let mut sent = 0;
                 for (tx, attached) in rest {
                     let mut item = msg.clone();
                     // Wait in short slices so a detach/close of this subscriber releases us.
                     while attached.load(Acquire) {
-                        let slice = deadline.map_or(WAIT_SLICE, |d| d.saturating_duration_since(Instant::now()).min(WAIT_SLICE));
+                        let slice = deadline.map_or(WAIT_SLICE, |d| {
+                            d.saturating_duration_since(Instant::now()).min(WAIT_SLICE)
+                        });
                         match tx.send_timeout(item, slice) {
                             Ok(()) => {
                                 sent += 1;
@@ -173,7 +183,12 @@ macro_rules! publisher_class {
             /// TimeoutError if some subscriber is still full at the deadline (others
             /// may already have the message).
             #[pyo3(signature = ($arg, timeout_ms = None))]
-            fn publish_wait(&self, py: Python<'_>, $arg: $argty, timeout_ms: Option<u64>) -> PyResult<usize> {
+            fn publish_wait(
+                &self,
+                py: Python<'_>,
+                $arg: $argty,
+                timeout_ms: Option<u64>,
+            ) -> PyResult<usize> {
                 self.c.publish_wait(py, || $make, timeout_ms)
             }
 
@@ -195,7 +210,12 @@ macro_rules! publisher_class {
             fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
                 slf
             }
-            fn __exit__(&self, _t: &Bound<'_, PyAny>, _v: &Bound<'_, PyAny>, _tb: &Bound<'_, PyAny>) -> bool {
+            fn __exit__(
+                &self,
+                _t: &Bound<'_, PyAny>,
+                _v: &Bound<'_, PyAny>,
+                _tb: &Bound<'_, PyAny>,
+            ) -> bool {
                 self.c.detach();
                 false
             }
@@ -207,7 +227,7 @@ macro_rules! publisher_class {
 }
 
 publisher_class!(SyncPublisher, "Publisher", Bytes, data: &[u8], Arc::from(data), data.len());
-publisher_class!(SyncObjPublisher, "ObjectPublisher", Obj, obj: PyObject, Arc::new(obj), 0);
+publisher_class!(SyncObjPublisher, "ObjectPublisher", Obj, obj: Py<PyAny>, Arc::new(obj), 0);
 
 // ── Subscriber ───────────────────────────────────────────────────────────────
 
@@ -246,10 +266,18 @@ impl<P: Payload> SubCore<P> {
             return Err(PyValueError::new_err("capacity must be > 0"));
         }
         let r = P::sync_registry().with_slot(name, |s| {
-            s.add_subscriber(capacity, raise_on_publishers_gone).map(|p| (s.clone(), p))
+            s.add_subscriber(capacity, raise_on_publishers_gone)
+                .map(|p| (s.clone(), p))
         });
         let (slot, p) = r.map_err(|Closed| closed_err("channel", name))?;
-        Ok(SubCore { slot, id: p.id, rx: p.rx, dropped: p.dropped, gone: p.gone, wake_rx: p.wake_rx })
+        Ok(SubCore {
+            slot,
+            id: p.id,
+            rx: p.rx,
+            dropped: p.dropped,
+            gone: p.gone,
+            wake_rx: p.wake_rx,
+        })
     }
 
     /// Raise-once check for raise_on_publishers_gone. Data always drains first
@@ -272,7 +300,7 @@ impl<P: Payload> SubCore<P> {
     fn wait(&self, py: Python<'_>, deadline: Option<Instant>) -> Waited<P> {
         let none = never::<()>();
         let wake = self.wake_rx.as_ref().unwrap_or(&none);
-        py.allow_threads(|| match deadline {
+        py.detach(|| match deadline {
             None => select! {
                 recv(self.rx) -> m => m.map_or(Waited::Closed, Waited::Data),
                 recv(wake) -> _ => Waited::Wake,
@@ -298,7 +326,14 @@ impl<P: Payload> SubCore<P> {
                 // is expensive under contention); only block when there is nothing.
                 Mode::Block | Mode::Until(_) => match self.rx.try_recv() {
                     Ok(i) => Waited::Data(i),
-                    Err(_) => self.wait(py, if let Mode::Until(d) = mode { Some(d) } else { None }),
+                    Err(_) => self.wait(
+                        py,
+                        if let Mode::Until(d) = mode {
+                            Some(d)
+                        } else {
+                            None
+                        },
+                    ),
                 },
             };
             match waited {
@@ -373,11 +408,11 @@ impl<P: Payload> Drop for SubCore<P> {
 /// `queue.Empty`, the Python convention for "nothing queued" when `None` is a valid message.
 fn empty_error(py: Python<'_>) -> PyErr {
     let ty = py
-        .import_bound("queue")
+        .import("queue")
         .and_then(|m| m.getattr("Empty"))
-        .and_then(|t| t.downcast_into::<PyType>().map_err(PyErr::from));
+        .and_then(|t| t.cast_into::<PyType>().map_err(PyErr::from));
     match ty {
-        Ok(t) => PyErr::from_type_bound(t, "queue is empty"),
+        Ok(t) => PyErr::from_type(t, "queue is empty"),
         Err(e) => e,
     }
 }
@@ -391,15 +426,15 @@ macro_rules! subscriber_class {
         impl $S {
             /// Block until a message arrives. Raises ChannelClosedError once the
             /// channel is closed and drained.
-            fn recv(&self, py: Python<'_>) -> PyResult<PyObject> {
+            fn recv(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
                 ($conv)(self, py, self.c.recv(py)?)
             }
 
-            fn recv_timeout(&self, py: Python<'_>, timeout_ms: u64) -> PyResult<PyObject> {
+            fn recv_timeout(&self, py: Python<'_>, timeout_ms: u64) -> PyResult<Py<PyAny>> {
                 ($conv)(self, py, self.c.recv_timeout(py, timeout_ms)?)
             }
 
-            fn try_recv(&self, py: Python<'_>) -> PyResult<PyObject> {
+            fn try_recv(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
                 match self.c.try_recv(py)? {
                     Some(p) => ($conv)(self, py, p),
                     None => ($empty)(py),
@@ -407,8 +442,12 @@ macro_rules! subscriber_class {
             }
 
             /// Everything currently queued, without blocking.
-            fn drain(&self, py: Python<'_>) -> PyResult<Vec<PyObject>> {
-                self.c.drain().into_iter().map(|p| ($conv)(self, py, p)).collect()
+            fn drain(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+                self.c
+                    .drain()
+                    .into_iter()
+                    .map(|p| ($conv)(self, py, p))
+                    .collect()
             }
 
             #[getter]
@@ -436,7 +475,7 @@ macro_rules! subscriber_class {
                 slf
             }
             /// Ends cleanly on close; PublishersGoneError still propagates.
-            fn __next__(&self, py: Python<'_>) -> PyResult<Option<PyObject>> {
+            fn __next__(&self, py: Python<'_>) -> PyResult<Option<Py<PyAny>>> {
                 match self.c.next(py)? {
                     Some(p) => ($conv)(self, py, p).map(Some),
                     None => Ok(None),
@@ -446,12 +485,22 @@ macro_rules! subscriber_class {
             fn __enter__(slf: PyRef<'_, Self>) -> PyRef<'_, Self> {
                 slf
             }
-            fn __exit__(&self, _t: &Bound<'_, PyAny>, _v: &Bound<'_, PyAny>, _tb: &Bound<'_, PyAny>) -> bool {
+            fn __exit__(
+                &self,
+                _t: &Bound<'_, PyAny>,
+                _v: &Bound<'_, PyAny>,
+                _tb: &Bound<'_, PyAny>,
+            ) -> bool {
                 self.c.detach();
                 false
             }
             fn __repr__(&self) -> String {
-                format!("{}(name={:?}, queue_depth={})", $py, self.c.slot.name, self.c.rx.len())
+                format!(
+                    "{}(name={:?}, queue_depth={})",
+                    $py,
+                    self.c.slot.name,
+                    self.c.rx.len()
+                )
             }
         }
     };
@@ -465,8 +514,10 @@ pub struct SyncSubscriber {
 subscriber_class!(
     SyncSubscriber,
     "Subscriber",
-    |_: &SyncSubscriber, py: Python<'_>, b: Bytes| -> PyResult<PyObject> { Ok(PyBytes::new_bound(py, &b).into_any().unbind()) },
-    |py: Python<'_>| -> PyResult<PyObject> { Ok(py.None()) }
+    |_: &SyncSubscriber, py: Python<'_>, b: Bytes| -> PyResult<Py<PyAny>> {
+        Ok(PyBytes::new(py, &b).into_any().unbind())
+    },
+    |py: Python<'_>| -> PyResult<Py<PyAny>> { Ok(py.None()) }
 );
 
 /// Receives the very object the publisher passed (`is` holds), or `copier(obj)`
@@ -475,37 +526,47 @@ subscriber_class!(
 #[pyclass(name = "ObjectSubscriber", module = "oceanliner.oceanliner")]
 pub struct SyncObjSubscriber {
     c: SubCore<Obj>,
-    copier: Option<PyObject>,
+    copier: Option<Py<PyAny>>,
 }
 
 subscriber_class!(
     SyncObjSubscriber,
     "ObjectSubscriber",
-    |s: &SyncObjSubscriber, py: Python<'_>, o: Obj| -> PyResult<PyObject> {
+    |s: &SyncObjSubscriber, py: Python<'_>, o: Obj| -> PyResult<Py<PyAny>> {
         match &s.copier {
             None => Ok(o.clone_ref(py)),
             Some(c) => c.call1(py, (o.bind(py),)),
         }
     },
-    |py: Python<'_>| -> PyResult<PyObject> { Err(empty_error(py)) }
+    |py: Python<'_>| -> PyResult<Py<PyAny>> { Err(empty_error(py)) }
 );
 
 // ── free functions ───────────────────────────────────────────────────────────
 
 #[pyfunction]
 pub fn publisher(name: &str) -> PyResult<SyncPublisher> {
-    Ok(SyncPublisher { c: PubCore::attach(name)? })
+    Ok(SyncPublisher {
+        c: PubCore::attach(name)?,
+    })
 }
 
 #[pyfunction]
 pub fn object_publisher(name: &str) -> PyResult<SyncObjPublisher> {
-    Ok(SyncObjPublisher { c: PubCore::attach(name)? })
+    Ok(SyncObjPublisher {
+        c: PubCore::attach(name)?,
+    })
 }
 
 #[pyfunction]
 #[pyo3(signature = (name, capacity = 1024, raise_on_publishers_gone = false))]
-pub fn subscriber(name: &str, capacity: usize, raise_on_publishers_gone: bool) -> PyResult<SyncSubscriber> {
-    Ok(SyncSubscriber { c: SubCore::attach(name, capacity, raise_on_publishers_gone)? })
+pub fn subscriber(
+    name: &str,
+    capacity: usize,
+    raise_on_publishers_gone: bool,
+) -> PyResult<SyncSubscriber> {
+    Ok(SyncSubscriber {
+        c: SubCore::attach(name, capacity, raise_on_publishers_gone)?,
+    })
 }
 
 #[pyfunction]
@@ -514,22 +575,30 @@ pub fn object_subscriber(
     name: &str,
     capacity: usize,
     raise_on_publishers_gone: bool,
-    copier: Option<PyObject>,
+    copier: Option<Py<PyAny>>,
 ) -> PyResult<SyncObjSubscriber> {
     if let Some(c) = &copier {
-        if !Python::with_gil(|py| c.bind(py).is_callable()) {
-            return Err(pyo3::exceptions::PyTypeError::new_err("copier must be callable or None"));
+        if !Python::attach(|py| c.bind(py).is_callable()) {
+            return Err(pyo3::exceptions::PyTypeError::new_err(
+                "copier must be callable or None",
+            ));
         }
     }
-    Ok(SyncObjSubscriber { c: SubCore::attach(name, capacity, raise_on_publishers_gone)?, copier })
+    Ok(SyncObjSubscriber {
+        c: SubCore::attach(name, capacity, raise_on_publishers_gone)?,
+        copier,
+    })
 }
 
 pub(crate) fn parse_age(older_than: f64) -> PyResult<Duration> {
     if !older_than.is_finite() || older_than < 0.0 {
-        return Err(PyValueError::new_err("older_than must be a non-negative number of seconds"));
+        return Err(PyValueError::new_err(
+            "older_than must be a non-negative number of seconds",
+        ));
     }
     // try_from: a huge finite value (1e30) would panic in from_secs_f64.
-    Duration::try_from_secs_f64(older_than).map_err(|_| PyValueError::new_err("older_than is too large"))
+    Duration::try_from_secs_f64(older_than)
+        .map_err(|_| PyValueError::new_err("older_than is too large"))
 }
 
 /// The five registry-management functions for one registry. Close: existing
@@ -569,9 +638,30 @@ macro_rules! registry_fns {
     };
 }
 
-registry_fns!(REGISTRY, close, reopen, sweep_closed, list_channels, list_closed);
-registry_fns!(OBJ_REGISTRY, object_close, object_reopen, object_sweep_closed, object_list_channels, object_list_closed);
-registry_fns!(crate::async_registry::AREGISTRY, async_close, async_reopen, async_sweep_closed, async_list_channels, async_list_closed);
+registry_fns!(
+    REGISTRY,
+    close,
+    reopen,
+    sweep_closed,
+    list_channels,
+    list_closed
+);
+registry_fns!(
+    OBJ_REGISTRY,
+    object_close,
+    object_reopen,
+    object_sweep_closed,
+    object_list_channels,
+    object_list_closed
+);
+registry_fns!(
+    crate::async_registry::AREGISTRY,
+    async_close,
+    async_reopen,
+    async_sweep_closed,
+    async_list_channels,
+    async_list_closed
+);
 registry_fns!(
     crate::async_registry::OBJ_AREGISTRY,
     async_object_close,
