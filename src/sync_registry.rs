@@ -1,4 +1,5 @@
-//! Process-global registry for the sync side. Pure Rust, no PyO3.
+//! Process-global registries for the sync side (bytes and object payloads).
+//! `Slot<P>` is generic over the payload and knows nothing about Python.
 //!
 //! Hot-path cost of the close feature: handles hold an `Arc<Slot>`, so
 //! `publish` never touches the registry map; it takes the slot's read lock
@@ -9,20 +10,18 @@
 //! Lock order is always registry map → slot.subs.
 
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
-use crate::registry::{Registry, SlotOps};
+use crate::registry::{Bytes, Obj, Registry, SlotOps};
 use once_cell::sync::Lazy;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::*};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
 
-pub type Item = Arc<[u8]>;
-
 pub struct Closed;
 
-struct SubEntry {
+struct SubEntry<P> {
     id: u64,
-    tx: Sender<Item>,
+    tx: Sender<P>,
     /// Cleared on detach/close so a blocked `publish_wait` stops waiting for it.
     attached: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
@@ -38,26 +37,26 @@ pub struct Gone {
     pub wake: Sender<()>,
 }
 
-pub struct SubParts {
+pub struct SubParts<P> {
     pub id: u64,
-    pub rx: Receiver<Item>,
+    pub rx: Receiver<P>,
     pub dropped: Arc<AtomicU64>,
     pub gone: Option<Gone>,
     /// Receiving end of `Gone::wake`, for blocking waits.
     pub wake_rx: Option<Receiver<()>>,
 }
 
-pub struct Slot {
+pub struct Slot<P> {
     pub name: String,
     closed: AtomicBool,
     closed_at: Mutex<Option<Instant>>,
     publishers: AtomicUsize,
-    subs: RwLock<Vec<SubEntry>>,
+    subs: RwLock<Vec<SubEntry<P>>>,
     next_id: AtomicU64,
 }
 
-impl Slot {
-    fn new(name: &str) -> Slot {
+impl<P> Slot<P> {
+    fn new(name: &str) -> Slot<P> {
         Slot {
             name: name.to_string(),
             closed: AtomicBool::new(false),
@@ -69,7 +68,7 @@ impl Slot {
     }
 
     pub fn is_closed(&self) -> bool {
-        SlotOps::is_closed(self)
+        self.closed.load(Acquire)
     }
     pub fn publisher_count(&self) -> usize {
         self.publishers.load(Acquire)
@@ -102,7 +101,7 @@ impl Slot {
         prev - 1
     }
 
-    pub fn add_subscriber(&self, capacity: usize, watch_gone: bool) -> Result<SubParts, Closed> {
+    pub fn add_subscriber(&self, capacity: usize, watch_gone: bool) -> Result<SubParts<P>, Closed> {
         let mut subs = self.subs.write().unwrap();
         if self.is_closed() {
             return Err(Closed);
@@ -128,8 +127,12 @@ impl Slot {
         debug!(name = %self.name, remaining_subscribers = subs.len(), "Subscriber dropped");
     }
 
-    /// Non-blocking fan-out. Returns (sent, skipped).
-    pub fn publish(&self, data: &[u8]) -> Result<(usize, usize), Closed> {
+    /// Non-blocking fan-out. Returns (sent, skipped). `make` builds the shared
+    /// payload and only runs if someone is subscribed; `len` is for logging.
+    pub fn publish(&self, make: impl FnOnce() -> P, len: usize) -> Result<(usize, usize), Closed>
+    where
+        P: Clone,
+    {
         let subs = self.subs.read().unwrap();
         if self.is_closed() {
             return Err(Closed);
@@ -137,7 +140,7 @@ impl Slot {
         if subs.is_empty() {
             return Ok((0, 0));
         }
-        let msg: Arc<[u8]> = Arc::from(data);
+        let msg = make();
         let (mut sent, mut skipped) = (0, 0);
         for e in subs.iter() {
             match e.tx.try_send(msg.clone()) {
@@ -153,12 +156,12 @@ impl Slot {
                 Err(TrySendError::Disconnected(_)) => {} // detaching; entry removed shortly
             }
         }
-        debug!(name = %self.name, bytes = data.len(), sent, skipped, "Message published");
+        debug!(name = %self.name, bytes = len, sent, skipped, "Message published");
         Ok((sent, skipped))
     }
 
     /// Cloned senders, for blocking fan-out outside any lock.
-    pub fn snapshot_senders(&self) -> Result<Vec<(Sender<Item>, Arc<AtomicBool>)>, Closed> {
+    pub fn snapshot_senders(&self) -> Result<Vec<(Sender<P>, Arc<AtomicBool>)>, Closed> {
         let subs = self.subs.read().unwrap();
         if self.is_closed() {
             return Err(Closed);
@@ -167,7 +170,7 @@ impl Slot {
     }
 }
 
-impl SlotOps for Slot {
+impl<P: Send + Sync + 'static> SlotOps for Slot<P> {
     fn create(name: &str) -> Self {
         Slot::new(name)
     }
@@ -195,4 +198,5 @@ impl SlotOps for Slot {
     }
 }
 
-pub static REGISTRY: Lazy<Registry<Slot>> = Lazy::new(Registry::new);
+pub static REGISTRY: Lazy<Registry<Slot<Bytes>>> = Lazy::new(Registry::new);
+pub static OBJ_REGISTRY: Lazy<Registry<Slot<Obj>>> = Lazy::new(Registry::new);

@@ -15,11 +15,14 @@ from __future__ import annotations
 
 import asyncio
 from types import TracebackType
-from typing import Self
+from typing import Any, Callable, Self
 
 from oceanliner import oceanliner as _ext
 
-__all__ = ["AsyncPublisher", "AsyncSubscriber", "async_publisher", "async_subscriber"]
+__all__ = [
+    "AsyncPublisher", "AsyncSubscriber", "async_publisher", "async_subscriber",
+    "AsyncObjectPublisher", "AsyncObjectSubscriber", "async_object_publisher", "async_object_subscriber",
+]
 
 
 class AsyncPublisher:
@@ -59,7 +62,7 @@ class AsyncPublisher:
         return repr(self._i)
 
     def __reduce__(self) -> tuple[object, ...]:
-        raise TypeError("AsyncPublisher is an in-process handle: it cannot be pickled or copied")
+        raise TypeError(f"{type(self).__name__} is an in-process handle: it cannot be pickled or copied")
 
     __copy__ = __deepcopy__ = lambda self, *a: self.__reduce__()  # noqa: E731
 
@@ -124,7 +127,7 @@ class AsyncSubscriber:
         return repr(self._i)
 
     def __reduce__(self) -> tuple[object, ...]:
-        raise TypeError("AsyncSubscriber is an in-process handle: it cannot be pickled or copied")
+        raise TypeError(f"{type(self).__name__} is an in-process handle: it cannot be pickled or copied")
 
     __copy__ = __deepcopy__ = lambda self, *a: self.__reduce__()  # noqa: E731
 
@@ -137,3 +140,84 @@ def async_subscriber(name: str, capacity: int = 1024, raise_on_publishers_gone: 
 def async_publisher(name: str, capacity: int = 1024) -> AsyncPublisher:
     """Attach an AsyncPublisher to ``name``. ``capacity`` is the ring size, fixed by whoever creates the name first."""
     return AsyncPublisher(_ext._async_publisher(name, capacity))
+
+
+# ── object channels: any Python object, passed by reference ──────────────────
+
+
+class AsyncObjectPublisher(AsyncPublisher):
+    """Like ``AsyncPublisher`` but ``publish`` takes any Python object. Nothing is
+    pickled or copied: every subscriber gets the same object (``is`` holds)."""
+
+    __slots__ = ()
+
+    async def publish(self, obj: Any) -> int:  # type: ignore[override]
+        n = self._i.publish_sync(obj)
+        await asyncio.sleep(0)
+        return n
+
+    def publish_sync(self, obj: Any) -> int:  # type: ignore[override]
+        return self._i.publish_sync(obj)
+
+
+class AsyncObjectSubscriber(AsyncSubscriber):
+    """Like ``AsyncSubscriber`` but yields Python objects. With a ``copier`` each
+    delivery is ``copier(obj)``, run on the event-loop thread; if it raises, that
+    message is consumed and the error propagates. ``None`` is a valid object."""
+
+    __slots__ = ("_cp",)
+
+    def __init__(self, inner: _ext._AsyncObjectSubscriber, copier: Callable[[Any], Any] | None) -> None:
+        super().__init__(inner)  # type: ignore[arg-type]
+        self._cp = copier
+
+    def _out(self, o: Any) -> Any:
+        return o if self._cp is None else self._cp(o)
+
+    async def recv(self) -> Any:
+        r = self._i.try_take()
+        if r is not None:
+            return self._out(r[0])
+        try:
+            o = await self._i.recv()
+        except BaseException:
+            self._i.settle()
+            raise
+        return self._out(o)
+
+    def drain(self) -> list[Any]:  # type: ignore[override]
+        return [self._out(o) for o in self._i.drain()]
+
+    async def __anext__(self) -> Any:
+        try:
+            r = self._i.try_take()
+        except _ext.ChannelClosedError:
+            raise StopAsyncIteration from None
+        if r is not None:
+            return self._out(r[0])
+        try:
+            o = await self._i.__anext__()
+        except BaseException:
+            self._i.settle()
+            raise
+        return self._out(o)
+
+
+def async_object_publisher(name: str, capacity: int = 1024) -> AsyncObjectPublisher:
+    """Attach an AsyncObjectPublisher to ``name``. Object channels are a separate
+    namespace from the bytes channels, so ``async_publisher("x")`` does not reach them."""
+    return AsyncObjectPublisher(_ext._async_object_publisher(name, capacity))
+
+
+def async_object_subscriber(
+    name: str,
+    capacity: int = 1024,
+    raise_on_publishers_gone: bool = False,
+    *,
+    copier: Callable[[Any], Any] | None = None,
+) -> AsyncObjectSubscriber:
+    """Attach an AsyncObjectSubscriber to ``name``. ``copier`` (any callable, e.g.
+    ``copy.deepcopy``) gives this subscriber its own copy of every object."""
+    if copier is not None and not callable(copier):
+        raise TypeError("copier must be callable or None")
+    return AsyncObjectSubscriber(_ext._async_object_subscriber(name, capacity, raise_on_publishers_gone), copier)

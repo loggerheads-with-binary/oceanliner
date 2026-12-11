@@ -1,6 +1,8 @@
 //! Name → slot map shared by the sync and async sides (each side has its own
 //! instance, so the two never see each other). Lock order: map → slot internals.
 
+use pyo3::prelude::*;
+use pyo3::types::PyBytes;
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -17,6 +19,43 @@ pub fn now() -> Instant {
 
 pub fn advance_clock(d: Duration) {
     CLOCK_OFFSET_NS.fetch_add(d.as_nanos() as u64, Relaxed);
+}
+
+/// What a channel carries. Bytes channels move `Arc<[u8]>`; object channels move
+/// `Arc<PyObject>` (shared by reference, never pickled). Each payload type has its
+/// own sync and async registry, so the four kinds never see each other.
+pub trait Payload: Clone + Send + Sync + 'static {
+    /// The Python object a subscriber receives for this payload (before any copier).
+    fn into_py_obj(self, py: Python<'_>) -> PyObject;
+    fn sync_registry() -> &'static Registry<crate::sync_registry::Slot<Self>>;
+    fn async_registry() -> &'static Registry<crate::async_registry::ASlot<Self>>;
+}
+
+pub type Bytes = Arc<[u8]>;
+pub type Obj = Arc<pyo3::PyObject>;
+
+impl Payload for Bytes {
+    fn into_py_obj(self, py: Python<'_>) -> PyObject {
+        PyBytes::new_bound(py, &self).into_any().unbind()
+    }
+    fn sync_registry() -> &'static Registry<crate::sync_registry::Slot<Self>> {
+        &crate::sync_registry::REGISTRY
+    }
+    fn async_registry() -> &'static Registry<crate::async_registry::ASlot<Self>> {
+        &crate::async_registry::AREGISTRY
+    }
+}
+
+impl Payload for Obj {
+    fn into_py_obj(self, py: Python<'_>) -> PyObject {
+        self.clone_ref(py)
+    }
+    fn sync_registry() -> &'static Registry<crate::sync_registry::Slot<Self>> {
+        &crate::sync_registry::OBJ_REGISTRY
+    }
+    fn async_registry() -> &'static Registry<crate::async_registry::ASlot<Self>> {
+        &crate::async_registry::OBJ_AREGISTRY
+    }
 }
 
 pub trait SlotOps: Send + Sync + 'static {

@@ -25,27 +25,34 @@ fn oceanliner(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     m.add_class::<sync_pubsub::SyncPublisher>()?;
     m.add_class::<sync_pubsub::SyncSubscriber>()?;
+    m.add_class::<sync_pubsub::SyncObjPublisher>()?;
+    m.add_class::<sync_pubsub::SyncObjSubscriber>()?;
+    m.add_class::<async_pubsub::AsyncPublisher>()?;
+    m.add_class::<async_pubsub::AsyncSubscriber>()?;
+    m.add_class::<async_pubsub::AsyncObjPublisher>()?;
+    m.add_class::<async_pubsub::AsyncObjSubscriber>()?;
     m.add("OceanError", py.get_type_bound::<sync_pubsub::OceanError>())?;
     m.add("ChannelClosedError", py.get_type_bound::<sync_pubsub::ChannelClosedError>())?;
     m.add("PublishersGoneError", py.get_type_bound::<sync_pubsub::PublishersGoneError>())?;
-
-    m.add_function(wrap_pyfunction!(sync_pubsub::publisher, m)?)?;
-    m.add_function(wrap_pyfunction!(sync_pubsub::subscriber, m)?)?;
-    m.add_function(wrap_pyfunction!(sync_pubsub::close_channel, m)?)?;
-    m.add_function(wrap_pyfunction!(sync_pubsub::reopen, m)?)?;
-    m.add_function(wrap_pyfunction!(sync_pubsub::sweep_closed, m)?)?;
-    m.add_function(wrap_pyfunction!(sync_pubsub::list_channels, m)?)?;
-    m.add_function(wrap_pyfunction!(sync_pubsub::list_closed, m)?)?;
-    m.add_class::<async_pubsub::AsyncPublisher>()?;
-    m.add_class::<async_pubsub::AsyncSubscriber>()?;
     m.add("SubscriberLagError", py.get_type_bound::<async_pubsub::SubscriberLagError>())?;
-    m.add_function(wrap_pyfunction!(async_pubsub::async_publisher, m)?)?;
-    m.add_function(wrap_pyfunction!(async_pubsub::async_subscriber, m)?)?;
-    m.add_function(wrap_pyfunction!(async_pubsub::async_close, m)?)?;
-    m.add_function(wrap_pyfunction!(async_pubsub::async_reopen, m)?)?;
-    m.add_function(wrap_pyfunction!(async_pubsub::async_sweep_closed, m)?)?;
-    m.add_function(wrap_pyfunction!(async_pubsub::async_list_channels, m)?)?;
-    m.add_function(wrap_pyfunction!(async_pubsub::async_list_closed, m)?)?;
+
+    macro_rules! add_fns {
+        ($($f:path),* $(,)?) => { $( m.add_function(wrap_pyfunction!($f, m)?)?; )* };
+    }
+    add_fns!(
+        sync_pubsub::publisher, sync_pubsub::subscriber,
+        sync_pubsub::close, sync_pubsub::reopen, sync_pubsub::sweep_closed,
+        sync_pubsub::list_channels, sync_pubsub::list_closed,
+        sync_pubsub::object_publisher, sync_pubsub::object_subscriber,
+        sync_pubsub::object_close, sync_pubsub::object_reopen, sync_pubsub::object_sweep_closed,
+        sync_pubsub::object_list_channels, sync_pubsub::object_list_closed,
+        async_pubsub::async_publisher, async_pubsub::async_subscriber,
+        sync_pubsub::async_close, sync_pubsub::async_reopen, sync_pubsub::async_sweep_closed,
+        sync_pubsub::async_list_channels, sync_pubsub::async_list_closed,
+        async_pubsub::async_object_publisher, async_pubsub::async_object_subscriber,
+        sync_pubsub::async_object_close, sync_pubsub::async_object_reopen, sync_pubsub::async_object_sweep_closed,
+        sync_pubsub::async_object_list_channels, sync_pubsub::async_object_list_closed,
+    );
     m.add_function(wrap_pyfunction!(logging::init_logging, m)?)?;
     m.add_function(wrap_pyfunction!(_advance_clock, m)?)?;
     Ok(())

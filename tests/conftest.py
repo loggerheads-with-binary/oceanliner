@@ -26,3 +26,5 @@ def name(request) -> str:
 def _clean() -> None:
     oceanliner.sweep_closed(0)
     oceanliner.async_sweep_closed(0)
+    oceanliner.object_sweep_closed(0)
+    oceanliner.async_object_sweep_closed(0)

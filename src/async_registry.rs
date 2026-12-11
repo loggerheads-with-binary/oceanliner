@@ -6,27 +6,25 @@
 //! and see `Closed`. Capacity is the ring size, fixed when the slot is created
 //! (first creator wins).
 
-use crate::registry::{Registry, SlotOps};
+use crate::registry::{Bytes, Obj, Registry, SlotOps};
 use once_cell::sync::Lazy;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, info, warn};
 
 pub use crate::sync_registry::Closed;
 
-pub type Msg = Arc<[u8]>;
-
-pub struct ASlot {
+pub struct ASlot<P> {
     pub name: String,
-    tx: RwLock<Option<broadcast::Sender<Msg>>>,
+    tx: RwLock<Option<broadcast::Sender<P>>>,
     closed_at: Mutex<Option<Instant>>,
     /// Publisher count; subscribers watching for "publishers gone" wait on it.
     pubs: watch::Sender<usize>,
 }
 
-impl ASlot {
-    fn make(name: &str) -> ASlot {
+impl<P: Clone + Send + 'static> ASlot<P> {
+    fn make(name: &str) -> ASlot<P> {
         ASlot {
             name: name.to_string(),
             tx: RwLock::new(None),
@@ -37,7 +35,7 @@ impl ASlot {
 
     /// The broadcast sender is created lazily by the first attach so the
     /// requested capacity can be applied (`create` has no capacity argument).
-    fn ensure_tx<'a>(&self, guard: &'a mut Option<broadcast::Sender<Msg>>, capacity: usize) -> &'a broadcast::Sender<Msg> {
+    fn ensure_tx<'a>(&self, guard: &'a mut Option<broadcast::Sender<P>>, capacity: usize) -> &'a broadcast::Sender<P> {
         guard.get_or_insert_with(|| {
             info!(name = %self.name, capacity, "Async channel created");
             broadcast::channel(capacity).0
@@ -73,7 +71,7 @@ impl ASlot {
         &self,
         capacity: usize,
         watch_gone: bool,
-    ) -> Result<(broadcast::Receiver<Msg>, Option<watch::Receiver<usize>>), Closed> {
+    ) -> Result<(broadcast::Receiver<P>, Option<watch::Receiver<usize>>), Closed> {
         let mut g = self.tx.write().unwrap();
         if self.closed_at.lock().unwrap().is_some() {
             return Err(Closed);
@@ -85,14 +83,14 @@ impl ASlot {
     }
 
     /// Never blocks. Returns the number of subscribers it was queued for.
-    pub fn publish(&self, msg: Msg) -> Result<usize, Closed> {
+    /// `len` is for logging.
+    pub fn publish(&self, msg: P, len: usize) -> Result<usize, Closed> {
         let g = self.tx.read().unwrap();
         match g.as_ref() {
             None => Err(Closed), // only a closed slot has no sender once a publisher is attached
             Some(tx) => {
-                let bytes = msg.len();
                 let sent = tx.send(msg).unwrap_or(0); // Err = no receivers
-                debug!(name = %self.name, bytes, sent, "Async message published");
+                debug!(name = %self.name, bytes = len, sent, "Async message published");
                 Ok(sent)
             }
         }
@@ -104,7 +102,7 @@ impl ASlot {
     }
 }
 
-impl SlotOps for ASlot {
+impl<P: Clone + Send + 'static> SlotOps for ASlot<P> {
     fn create(name: &str) -> Self {
         ASlot::make(name)
     }
@@ -132,10 +130,11 @@ impl SlotOps for ASlot {
     }
 }
 
-impl ASlot {
+impl<P: Clone + Send + 'static> ASlot<P> {
     pub fn is_closed(&self) -> bool {
         SlotOps::is_closed(self)
     }
 }
 
-pub static AREGISTRY: Lazy<Registry<ASlot>> = Lazy::new(Registry::new);
+pub static AREGISTRY: Lazy<Registry<ASlot<Bytes>>> = Lazy::new(Registry::new);
+pub static OBJ_AREGISTRY: Lazy<Registry<ASlot<Obj>>> = Lazy::new(Registry::new);
