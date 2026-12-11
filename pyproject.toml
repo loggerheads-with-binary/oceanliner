@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name            = "oceanliner"
-version         = "0.1.0"
+version         = "0.1.5"
 description     = "Named in-process pub/sub for Python, powered by Rust"
 requires-python = ">=3.10,<3.15"
 readme          = "README.md"

@@ -2,7 +2,7 @@
 """Copy one Sphinx build into a versioned gh-pages site tree.
 
 Layout after each run:
-  /<version>/   one folder per release tag (for example /0.1.0/)
+  /<version>/   one folder per release tag (for example /0.1.5/)
   /dev/         latest build from main
   /stable/      redirect to the highest release
   /versions.html  list of every published folder
