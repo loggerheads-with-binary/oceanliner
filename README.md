@@ -30,7 +30,7 @@ pub.publish(b"order-123")
 assert sub.recv() == b"order-123"
 ```
 
-> **Status:** `0.1.5`, available on [PyPI](https://pypi.org/project/oceanliner/). Sync and async APIs are complete.
+> **Status:** `0.1.6`, available on [PyPI](https://pypi.org/project/oceanliner/). Sync and async APIs are complete.
 > Sibling of [ferryboat](https://github.com/loggerheads-with-binary/ferryboat), which gives you point-to-point
 > channels by passing `(tx, rx)` handles instead of names.
 

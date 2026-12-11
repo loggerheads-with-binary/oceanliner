@@ -82,4 +82,7 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      # Sigstore attestations failed repeatedly with Rekor 500 errors. Packages upload without them.
       - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          attestations: false

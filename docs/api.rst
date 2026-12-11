@@ -2,6 +2,9 @@ API reference
 =============
 
 Everything below is importable from the top-level ``oceanliner`` package.
+Messages are ``bytes`` except on object channels. Handles are in-process only
+and cannot be pickled or sent to another process. For exception semantics see
+:doc:`errors`.
 
 .. currentmodule:: oceanliner
 
